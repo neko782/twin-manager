@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::{digest, signature};
 use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, io::Write, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
+use std::{collections::BTreeMap, io::{Seek, SeekFrom, Write}, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
 
 pub const RELEASES: &str = "https://github.com/neko782/twin-manager/releases";
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
@@ -149,28 +149,68 @@ impl Updater {
         ensure!(want.size <= MAX_SIZE, "The update is too large");
         std::fs::create_dir_all(&self.dir)?;
         let path = self.dir.join(name);
-        let mut out = std::fs::File::create(&path)?;
-        let mut r = client()?.get(format!("{RELEASES}/download/v{}/{name}", l.version)).send().await?.error_for_status()?;
-        let (mut hash, mut size) = (digest::Context::new(&digest::SHA384), 0);
-        while let Some(part) = r.chunk().await.context("The download was interrupted")? {
-            size += part.len() as u64;
-            ensure!(size <= want.size, "The downloaded file is not the signed one");
-            hash.update(&part);
-            out.write_all(&part)?;
-            self.set(State::Downloading { version: l.version.clone(), percent: (size * 100 / want.size.max(1)) as u8 });
-        }
-        out.sync_all()?;
-        if size != want.size || HEXLOWER.encode(hash.finish().as_ref()) != want.sha384 {
-            let _ = std::fs::remove_file(&path);
-            bail!("The downloaded file is not the signed one");
-        }
+        let url = format!("{RELEASES}/download/v{}/{name}", l.version);
+        download(&client(true)?, &url, want, &path, Duration::from_secs(3), |percent| {
+            self.set(State::Downloading { version: l.version.clone(), percent });
+        })
+        .await?;
         Ok(path)
     }
 }
 
+/// How often in a row a connection may bring nothing at all before giving up.
+const TRIES: u32 = 10;
+
+/// Slow links stall and break, so this continues where it stopped, also on a later attempt.
+async fn download(c: &reqwest::Client, url: &str, want: &File, path: &Path, pause: Duration, progress: impl Fn(u8)) -> Result<()> {
+    let start = |have: &[u8]| {
+        let mut h = digest::Context::new(&digest::SHA384);
+        h.update(have);
+        h
+    };
+    let have = std::fs::read(path).ok().filter(|d| (d.len() as u64) < want.size).unwrap_or_default();
+    let (mut size, mut hash) = (have.len() as u64, start(&have));
+    let mut out = std::fs::OpenOptions::new().create(true).write(true).truncate(false).open(path)?;
+    out.set_len(size)?;
+    out.seek(SeekFrom::End(0))?;
+    let mut empty = 0;
+    while size < want.size {
+        let before = size;
+        let r = c.get(url).header("range", format!("bytes={size}-")).send().await.and_then(|r| r.error_for_status());
+        if let Ok(mut r) = r {
+            if r.status() != reqwest::StatusCode::PARTIAL_CONTENT && size > 0 {
+                // This server only sends whole files.
+                (size, hash) = (0, start(&[]));
+                out.set_len(0)?;
+                out.seek(SeekFrom::Start(0))?;
+            }
+            while let Ok(Some(part)) = r.chunk().await {
+                size += part.len() as u64;
+                if size > want.size {
+                    break;
+                }
+                hash.update(&part);
+                out.write_all(&part)?;
+                progress((size * 100 / want.size) as u8);
+            }
+        }
+        empty = if size > before { 0 } else { empty + 1 };
+        ensure!(empty < TRIES, "The connection keeps breaking. Trying again continues where it stopped.");
+        if size < want.size {
+            tokio::time::sleep(pause).await;
+        }
+    }
+    out.sync_all()?;
+    if size != want.size || HEXLOWER.encode(hash.finish().as_ref()) != want.sha384 {
+        let _ = std::fs::remove_file(path);
+        bail!("The downloaded file is not the signed one");
+    }
+    Ok(())
+}
+
 /// github.com only offers key exchange on 256-bit curves, so unlike everywhere else those are allowed
 /// here. What is downloaded is public, and only the signature decides whether it is used.
-fn client() -> Result<reqwest::Client> {
+fn client(https_only: bool) -> Result<reqwest::Client> {
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()?
@@ -178,10 +218,10 @@ fn client() -> Result<reqwest::Client> {
         .with_no_client_auth();
     Ok(reqwest::Client::builder()
         .tls_backend_preconfigured(tls)
-        .https_only(true)
+        .https_only(https_only)
         .user_agent("twin-manager")
         .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(30))
+        .read_timeout(Duration::from_secs(20))
         .build()?)
 }
 
@@ -196,7 +236,7 @@ async fn small(c: &reqwest::Client, name: &str) -> Result<Vec<u8>> {
 }
 
 async fn find(file: &str) -> Result<Option<List>> {
-    let c = client()?;
+    let c = client(true)?;
     let (list, sig) = (small(&c, "update.json").await?, small(&c, "update.sig").await?);
     Ok(check(KEY, &list, &sig, CURRENT)?.filter(|l| l.files.contains_key(file)))
 }
@@ -233,11 +273,62 @@ mod tests {
         assert!(check(KEY, &l, &s, "0.9.3").is_err());
     }
 
+    /// Serves `data`, but hangs up after 10 000 bytes each time. Without `ranges` it always starts over.
+    async fn flaky_server(data: Vec<u8>, ranges: bool) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/file", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            let mut n = 0;
+            while let Ok((mut s, _)) = l.accept().await {
+                n += 1;
+                let mut b = [0; 2048];
+                let got = s.read(&mut b).await.unwrap();
+                let ask = String::from_utf8_lossy(&b[..got]).to_lowercase();
+                let from: usize = ask.split("range: bytes=").nth(1).unwrap().split('-').next().unwrap().parse().unwrap();
+                let from = if ranges { from } else { 0 };
+                let status = if ranges { "206 Partial Content" } else { "200 OK" };
+                let _ = s.write_all(format!("HTTP/1.1 {status}\r\ncontent-length: {}\r\n\r\n", data.len() - from).as_bytes()).await;
+                // Without ranges only an uninterrupted third connection can succeed.
+                let cut = if ranges || n < 3 { 10_000 } else { usize::MAX };
+                let _ = s.write_all(&data[from..data.len().min(from.saturating_add(cut))]).await;
+                let _ = s.shutdown().await;
+            }
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn broken_downloads_continue() {
+        let data: Vec<u8> = (0..95_000u32).map(|i| (i * 7 + i / 251) as u8).collect();
+        let sha384 = HEXLOWER.encode(digest::digest(&digest::SHA384, &data).as_ref());
+        let good = File { size: data.len() as u64, sha384 };
+        let dir = std::env::temp_dir().join(format!("twin-update-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (c, path) = (client(false).unwrap(), dir.join("f"));
+        for ranges in [true, false] {
+            let url = flaky_server(data.clone(), ranges).await;
+            // Something is left from an earlier attempt.
+            std::fs::write(&path, &data[..5000]).unwrap();
+            download(&c, &url, &good, &path, MS, |_| {}).await.unwrap();
+            assert!(std::fs::read(&path).unwrap() == data);
+        }
+        // A wrong remainder is noticed and thrown away.
+        let url = flaky_server(data.clone(), true).await;
+        std::fs::write(&path, [9; 5000]).unwrap();
+        assert!(download(&c, &url, &good, &path, MS, |_| {}).await.is_err() && !path.exists());
+        // Nobody there: gives up, but keeps what it has.
+        std::fs::write(&path, &data[..5000]).unwrap();
+        assert!(download(&c, "http://127.0.0.1:1/", &good, &path, MS, |_| {}).await.is_err() && path.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    const MS: Duration = Duration::from_millis(1);
+
     /// Needs the internet: `cargo test -p twin-core -- --ignored`
     #[tokio::test]
     #[ignore]
     async fn published_release_is_genuine() {
-        let c = client().unwrap();
+        let c = client(true).unwrap();
         let (list, sig) = (small(&c, "update.json").await.unwrap(), small(&c, "update.sig").await.unwrap());
         let l = check(KEY, &list, &sig, "0.0.0").unwrap().unwrap();
         for f in ["twin-manager-linux", "twin-manager-windows.exe", "twin-manager-android.apk"] {

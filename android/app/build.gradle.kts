@@ -32,7 +32,16 @@ android {
             keyPassword = signing.getProperty("password")
         }
     }
-    buildTypes { release { signingConfig = signingConfigs["own"] } }
+    buildTypes {
+        release {
+            signingConfig = signingConfigs["own"]
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"))
+        }
+    }
+    // Compressed: updates are downloaded over slow connections too.
+    packaging { jniLibs.useLegacyPackaging = true }
     buildFeatures { compose = true }
 }
 
