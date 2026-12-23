@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/core", "crates/desktop", "crates/android"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "0BSD"
+repository = "https://github.com/neko782/twin-manager"
+
+[workspace.dependencies]
+anyhow = "1"
+tokio = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "time", "io-util"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+strip = true
+lto = "thin"
+# A codec running unoptimised is unusable, even while debugging.
+[profile.dev.package."*"]
+opt-level = 2

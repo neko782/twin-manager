@@ -1,0 +1,11 @@
+<resources>
+    <color name="brand">#0D9488</color>
+    <string name="control_description">Lets a paired device tap and type on this phone, only while you have allowed it in Twin Manager. It cannot read what is in your apps. You can switch it off here at any time.</string>
+    <style name="Theme.Twin" parent="android:Theme.Material.Light.NoActionBar" />
+    <style name="Theme.Prompt" parent="Theme.Twin">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:backgroundDimAmount">0.6</item>
+    </style>
+</resources>

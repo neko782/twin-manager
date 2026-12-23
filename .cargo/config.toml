@@ -1,0 +1,6 @@
+# The Windows exe must run on a PC without MinGW's DLLs, so link the C++ runtime into it.
+[env]
+CXXSTDLIB_x86_64_pc_windows_gnu = "static=stdc++"
+
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-L", "native=/usr/x86_64-w64-mingw32/lib"]

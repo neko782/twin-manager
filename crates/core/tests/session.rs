@@ -1,0 +1,215 @@
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::mpsc;
+use twin_core::{host::{Ask, Host, Status}, proto::*, store::Device, viewer::{Event, Viewer}};
+
+fn dir(n: &str) -> PathBuf {
+    let d = std::env::temp_dir().join(format!("twin-test-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    d
+}
+
+async fn until(h: &Host, what: &str, f: impl Fn(&Status) -> bool) -> Status {
+    let mut rx = h.subscribe();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let s = h.status();
+            if f(&s) { return s }
+            rx.changed().await.unwrap();
+        }
+    }).await.unwrap_or_else(|_| panic!("timed out: {what}: {:?}", h.status()))
+}
+
+async fn host(n: &str) -> Arc<Host> {
+    let h = Host::new(tokio::runtime::Handle::current(), &dir(n), "PC", false, false).unwrap();
+    h.set_encoders(vec![Codec::Hevc]);
+    assert!(!h.status().enabled, "must start switched off");
+    h.set_enabled(true);
+    until(&h, "online", |s| s.online).await;
+    h
+}
+
+async fn answer(h: &Host, ask: Ask, yes: bool) {
+    let s = until(h, "prompt", |s| s.prompt.is_some()).await;
+    let p = s.prompt.unwrap();
+    assert_eq!(p.ask, ask);
+    h.answer(p.id, yes);
+}
+
+async fn paired(n: &str) -> (Arc<Host>, Arc<Viewer>, Device) {
+    let h = host(&format!("{n}-h")).await;
+    let v = Viewer::new(&dir(&format!("{n}-v")), "Laptop", false).unwrap();
+    h.start_pairing();
+    let code = h.status().pairing_code.unwrap();
+    let number = std::sync::Mutex::new(String::new());
+    let compare = async {
+        // Both screens show the same number before anything is accepted.
+        while number.lock().unwrap().is_empty() || h.status().prompt.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let n = number.lock().unwrap().clone();
+        assert!(n.len() == 14 && h.status().prompt.unwrap().text.ends_with(&n));
+        answer(&h, Ask::Pair, true).await
+    };
+    let (d, _) = tokio::join!(v.pair(&code, h.address(), |n| *number.lock().unwrap() = n), compare);
+    (h, v, d.unwrap())
+}
+
+struct Watch { tx: Option<mpsc::Sender<Msg>>, rx: mpsc::UnboundedReceiver<Event> }
+impl Watch {
+    fn start(h: &Host, v: &Arc<Viewer>, d: &Device) -> Self {
+        let (tx, out) = mpsc::channel(64);
+        let (etx, rx) = mpsc::unbounded_channel();
+        let (v, d, at) = (v.clone(), d.clone(), h.address());
+        tokio::spawn(async move { v.watch(&d, vec![Codec::Hevc, Codec::Av1], at, out, |e| { let _ = etx.send(e); }).await });
+        Self { tx: Some(tx), rx }
+    }
+    async fn next(&mut self) -> Event {
+        tokio::time::timeout(Duration::from_secs(20), self.rx.recv()).await.expect("event").expect("open")
+    }
+    async fn send(&self, m: Msg) { self.tx.as_ref().unwrap().send(m).await.unwrap() }
+    async fn ended(&mut self) -> String {
+        loop { if let Event::Ended(r) = self.next().await { return r } }
+    }
+}
+fn frame(key: bool, n: u8) -> Frame { Frame { key, codec: Codec::Hevc, width: 4, height: 2, data: vec![n; 100_000] } }
+fn click() -> Msg { Msg::Input { e: InputEvent::Button { x: 1, y: 2, button: 0, down: true } } }
+fn input(h: &Host) -> Option<InputEvent> { h.next_input(Duration::from_millis(400)) }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn full_session() {
+    let (h, v, d) = paired("full").await;
+    let mut w = Watch::start(&h, &v, &d);
+    let s = until(&h, "view prompt", |s| s.prompt.is_some()).await;
+    assert!(s.live.is_none(), "nothing may be live before consent");
+    answer(&h, Ask::View, true).await;
+    assert!(matches!(w.next().await, Event::Accepted { .. }));
+    let id = until(&h, "live", |s| s.live.is_some()).await.live.unwrap().id;
+
+    // Video; frames before the first keyframe are withheld.
+    assert!(h.push_frame(id, frame(false, 0)));
+    let p = h.plan(id, Duration::ZERO).unwrap();
+    assert!(p.ready && p.key && p.codec == Codec::Hevc, "{p:?}");
+    assert!(h.push_frame(id, frame(true, 1)));
+    let Event::Video(f) = w.next().await else { panic!() };
+    assert_eq!(f, frame(true, 1));
+    w.send(Msg::Ack).await;
+
+    // Codec fallback.
+    w.send(Msg::CodecFailed { codec: Codec::Hevc }).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let p = h.plan(id, Duration::ZERO).unwrap();
+    assert!(p.key && p.codec == Codec::H264);
+    assert!(!h.codec_failed(id, Codec::H264));
+    let frame = |key, n| Frame { codec: Codec::H264, ..frame(key, n) };
+
+    // Input without control is ignored, even a forged ReleaseAll.
+    w.send(click()).await;
+    w.send(Msg::Input { e: InputEvent::ReleaseAll }).await;
+    assert_eq!(input(&h), None);
+
+    w.send(Msg::RequestControl).await;
+    answer(&h, Ask::Control, true).await;
+    assert!(matches!(w.next().await, Event::Control(true)));
+    w.send(click()).await;
+    assert!(matches!(input(&h), Some(InputEvent::Button { .. })));
+
+    // Queued input dies with the permission.
+    w.send(click()).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    h.revoke_control();
+    assert_eq!(input(&h), Some(InputEvent::ReleaseAll));
+    assert_eq!(input(&h), None);
+    assert!(matches!(w.next().await, Event::Control(false)));
+
+    // Paused: no frames, and a fresh keyframe is needed afterwards.
+    h.set_paused(true);
+    assert!(matches!(w.next().await, Event::Paused(true)));
+    assert!(h.push_frame(id, frame(true, 2)));
+    assert!(!h.plan(id, Duration::ZERO).unwrap().ready);
+    h.set_paused(false);
+    assert!(matches!(w.next().await, Event::Paused(false)), "no video may arrive while paused");
+    assert!(h.push_frame(id, frame(false, 3)));
+    assert!(h.push_frame(id, frame(true, 4)));
+    let Event::Video(f) = w.next().await else { panic!() };
+    assert_eq!(f.data[0], 4);
+
+    h.stop();
+    assert!(!h.push_frame(id, frame(true, 5)));
+    assert_eq!(w.ended().await, "You stopped sharing");
+    assert!(h.status().enabled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn declining_and_cooldown() {
+    let (h, v, d) = paired("deny").await;
+    let mut w = Watch::start(&h, &v, &d);
+    answer(&h, Ask::View, false).await;
+    assert_eq!(w.ended().await, "The request was declined");
+    let mut w = Watch::start(&h, &v, &d);
+    assert!(w.ended().await.contains("Wait"));
+    assert!(h.status().prompt.is_none() && h.status().live.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn strangers_and_bad_codes() {
+    let (h, _v, d) = paired("bad").await;
+    // Knows the host's address and key, but is not paired: no prompt at all.
+    let x = Viewer::new(&dir("bad-x"), "Stranger", false).unwrap();
+    let mut w = Watch::start(&h, &x, &d);
+    assert_eq!(w.ended().await, "This device is not paired");
+    // Wrong secret, then reuse of a spent code.
+    h.start_pairing();
+    let good = h.status().pairing_code.unwrap();
+    let mut b = good.clone().into_bytes();
+    let i = 80;
+    b[i] = if b[i] == b'A' { b'B' } else { b'A' };
+    let bad = String::from_utf8(b).unwrap();
+    assert!(x.pair(&bad, h.address(), |_| {}).await.unwrap_err().to_string().contains("wrong"));
+    let (r, _) = tokio::join!(x.pair(&good, h.address(), |_| {}), answer(&h, Ask::Pair, false));
+    assert_eq!(r.unwrap_err().to_string(), "Pairing was declined");
+    assert!(x.pair(&good, h.address(), |_| {}).await.unwrap_err().to_string().contains("wrong"));
+    assert_eq!(h.status().devices.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn impostor_host_is_rejected() {
+    let (_h, v, d) = paired("imp").await;
+    let other = host("imp-other").await;
+    let mut w = Watch::start(&other, &v, &d);
+    assert!(w.ended().await.contains("not the device you paired with"));
+    assert!(other.status().prompt.is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn switches() {
+    let (h, v, d) = paired("sw").await;
+    let mut w = Watch::start(&h, &v, &d);
+    answer(&h, Ask::View, true).await;
+    w.next().await;
+    // Control disabled: refused without bothering anyone.
+    h.set_allow_control(false);
+    w.send(Msg::RequestControl).await;
+    assert!(matches!(w.next().await, Event::ControlDenied));
+    assert!(h.status().prompt.is_none());
+    // Removing the device ends its session.
+    h.remove_device(&d_key(&h));
+    assert_eq!(w.ended().await, "This device was removed");
+    // Main switch.
+    h.set_enabled(false);
+    let s = h.status();
+    assert!(!s.enabled && !s.online && s.live.is_none() && h.address().is_none());
+}
+fn d_key(h: &Host) -> String { h.status().devices[0].key.clone() }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn viewer_leaving_cleans_up() {
+    let (h, v, d) = paired("leave").await;
+    let mut w = Watch::start(&h, &v, &d);
+    answer(&h, Ask::View, true).await;
+    w.next().await;
+    w.send(Msg::RequestControl).await;
+    until(&h, "prompt", |s| s.prompt.is_some()).await;
+    w.tx = None;
+    let s = until(&h, "gone", |s| s.live.is_none()).await;
+    assert!(s.prompt.is_none(), "stale control prompt left behind");
+}

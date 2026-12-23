@@ -1,5 +1,108 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# twin-manager
+# Twin Manager
 
-Created in [N4 Code](https://github.com/neko782/n4-code).
+Watch, and when allowed control, another person's Windows PC or Android phone from Linux. Made for
+two people who trust each other: the person being watched agrees every time and can always see it.
+
+| | Shares its screen | Watches |
+|---|---|---|
+| Windows 10/11 | yes | |
+| Android 13+ (64-bit ARM) | yes | |
+| Linux | | yes |
+
+Download it from the [releases](https://github.com/neko782/twin-manager/releases/latest).
+
+## Use
+
+1. On the PC or phone: open Twin Manager, switch **Sharing** on, tap **Create pairing code**, and send the code.
+2. On Linux: paste the code, press **Pair**. Both screens show the same number; the other person compares it and confirms.
+3. From then on: **Ask to watch** on Linux, and the other person accepts. **Ask for control** is a separate question.
+
+Android control also needs *Settings > Accessibility > Twin Manager control*. For an app installed
+from a file, Android may first require *App info > ⋮ > Allow restricted settings*.
+
+Both sides need the same version of Twin Manager.
+
+## Updates
+
+The apps look for a new version at startup and twice a day, and offer it with a button. Nothing is downloaded
+or installed without a tap, and never during a session. Every update must be signed with an ML-DSA-87 key that is
+built into the app and is not stored on GitHub, and must be newer than the installed version. GitHub sees the IP address of
+whoever checks.
+
+On Android, the system asks for permission to install the first time. On Linux and Windows, the app must be in a
+folder you can write to.
+
+## Prompts and switches
+
+- Sharing is off when the app starts, and nothing starts by itself with the system.
+- Pairing, watching and control are each asked for on the shared device, above whatever is open. The button to decline
+  counts down from 45 seconds and then declines by itself. After that, the same device cannot ask again for 30 seconds.
+- On Android, prompts open above other apps once the accessibility service or *Display over other apps* is on.
+  Otherwise they arrive as a notification.
+- There is no unattended access and no way to remember a yes.
+- While watched, Windows shows a bar that is always on top, and Android shows a notification plus its own
+  screen sharing indicator. While controlled, Android also shows a floating bar.
+- Off switches: **Stop**, **Pause**, **Take back control**, the main switch, `Ctrl+Alt+F12` on Windows, a Quick
+  Settings tile on Android, or closing the Windows app.
+- Remote input is ignored on Twin Manager itself, so a viewer cannot approve its own requests.
+
+## Picture quality
+
+- Nothing is queued: a picture is only taken when the link is ready for it, so a slow link shows fewer pictures, not old ones.
+- Bitrate, size and frame rate follow the speed of the link, from about 0.1 to 14 Mbit/s.
+- AV1 is used if both devices have hardware for it, then HEVC, then H.264. Hovering over the device's name while
+  watching shows which. H.264 also works without any hardware support.
+
+## Security
+
+Everything runs inside a TLS 1.3 session between the two devices, with a single allowed choice for each part:
+
+| Part | Used |
+|---|---|
+| Key exchange | SecP384r1MLKEM1024 (P-384 and ML-KEM-1024 combined) |
+| Device identity | ML-DSA-87, both sides, pinned when pairing |
+| Traffic | AES-256-GCM, SHA-384 |
+| Pairing | one-time 384-bit secret, HMAC-SHA-384 bound to the session, valid 10 minutes, plus a number to compare |
+| Updates | ML-DSA-87 signature, SHA-384 |
+
+No fallback exists. The implementation is rustls with AWS-LC; no cryptography is home-made.
+
+[iroh](https://github.com/n0-computer/iroh) finds the other device, connects directly when possible and otherwise
+goes through its public relays. Its addresses are Ed25519 keys, which cannot be changed, so nothing above depends
+on them: someone who broke one could disrupt or misroute a connection, not read it or pose as a paired device.
+
+What this does not protect against:
+
+- The relay and lookup servers can see both IP addresses, and when and how much data flows.
+- Whoever gets into either computer's user account can read that device's keys (`device.json`).
+- Someone in control can do whatever the person at the device could do, apart from operating this app and,
+  on Windows, administrator prompts and the lock screen.
+- It has had no independent security review.
+
+## Limits
+
+- Windows shares the main monitor, without sound.
+- On Android a drag is performed when the mouse button is released, not live. Apps that block screenshots appear black.
+- Files and clipboard contents are not transferred.
+
+## Build
+
+On Linux, with Rust, MinGW-w64, NASM, CMake, FFmpeg, JDK 17 and the Android SDK and NDK:
+
+```sh
+rustup target add x86_64-pc-windows-gnu aarch64-linux-android
+./build.sh              # or: ./build.sh linux windows android
+cargo test -p twin-core
+```
+
+The results are in `dist/`. The Linux app uses the system's FFmpeg libraries, so rebuild it after a major FFmpeg update. Keep `android/release.keystore` and `android/signing.properties` (not in git): Android
+only accepts updates signed with the same key.
+
+`release.sh` publishes a version. If you publish your own fork, change `RELEASES` in `crates/core/src/update.rs` and make
+your own key with `cargo run -p twin-core --example release -- keygen KEY crates/core/src/update.pub`.
+
+## License
+
+[0BSD](LICENSE). The released apps also contain other open source software, listed in `THIRD-PARTY.txt` of each release.

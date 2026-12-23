@@ -1,0 +1,105 @@
+//! This device's keys and the devices it has been paired with, in one private file.
+use anyhow::{Context, Result};
+use data_encoding::HEXLOWER;
+use serde::{Deserialize, Serialize};
+use std::{fs, io::Write, path::{Path, PathBuf}};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Device {
+    /// SHA-384 of the peer's ML-DSA-87 public key, hex. This is what is actually trusted.
+    pub key: String,
+    /// Where to reach the peer (iroh endpoint id). Only stored by viewers.
+    pub address: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Data {
+    /// iroh routing key, 32 bytes hex. Only used for addressing.
+    route_key: String,
+    /// ML-DSA-87 private key, PKCS#8 hex.
+    identity_key: String,
+    devices: Vec<Device>,
+    allow_control: bool,
+}
+
+pub struct Store {
+    path: PathBuf,
+    data: Data,
+}
+
+impl Store {
+    pub fn open(dir: &Path) -> Result<Self> {
+        fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
+        let path = dir.join("device.json");
+        if path.exists() {
+            // Never silently replace a damaged file: that would discard the identity.
+            let data = serde_json::from_slice(&fs::read(&path)?)
+                .with_context(|| format!("{} is damaged", path.display()))?;
+            return Ok(Self { path, data });
+        }
+        let mut route = [0u8; 32];
+        aws_lc_rs::rand::fill(&mut route)?;
+        let s = Self {
+            path,
+            data: Data {
+                route_key: HEXLOWER.encode(&route),
+                identity_key: HEXLOWER.encode(&crate::secure::generate_identity()?),
+                devices: vec![],
+                allow_control: true,
+            },
+        };
+        s.save()?;
+        Ok(s)
+    }
+
+    fn save(&self) -> Result<()> {
+        let tmp = self.path.with_extension("tmp");
+        let mut o = fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            o.mode(0o600);
+        }
+        let mut f = o.open(&tmp)?;
+        f.write_all(&serde_json::to_vec_pretty(&self.data)?)?;
+        f.sync_all()?;
+        fs::rename(tmp, &self.path)?;
+        Ok(())
+    }
+
+    pub fn route_key(&self) -> Result<[u8; 32]> {
+        HEXLOWER.decode(self.data.route_key.as_bytes())?.try_into().ok().context("bad route key")
+    }
+    pub fn identity_key(&self) -> Result<Vec<u8>> {
+        Ok(HEXLOWER.decode(self.data.identity_key.as_bytes())?)
+    }
+    pub fn devices(&self) -> &[Device] {
+        &self.data.devices
+    }
+    pub fn find(&self, key: &str) -> Option<&Device> {
+        self.data.devices.iter().find(|d| d.key == key)
+    }
+    pub fn add(&mut self, d: Device) -> Result<()> {
+        self.data.devices.retain(|x| x.key != d.key);
+        self.data.devices.push(d);
+        self.save()
+    }
+    pub fn remove(&mut self, key: &str) -> Result<()> {
+        self.data.devices.retain(|x| x.key != key);
+        self.save()
+    }
+    pub fn allow_control(&self) -> bool {
+        self.data.allow_control
+    }
+    pub fn set_allow_control(&mut self, on: bool) -> Result<()> {
+        self.data.allow_control = on;
+        self.save()
+    }
+}

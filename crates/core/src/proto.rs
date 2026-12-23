@@ -1,0 +1,130 @@
+//! Wire format inside the encrypted session: `u32 length | u8 kind | body`.
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+pub const VERSION: u32 = 2;
+/// Largest message a host accepts; viewers only ever send small JSON.
+pub const HOST_LIMIT: usize = 16 * 1024;
+pub const VIEWER_LIMIT: usize = 16 * 1024 * 1024;
+
+/// Ordered by how small they make the same picture.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+#[repr(u8)]
+pub enum Codec {
+    H264 = 0,
+    Hevc = 1,
+    Av1 = 2,
+}
+
+impl Codec {
+    pub fn from_u8(n: u8) -> Option<Self> {
+        [Codec::H264, Codec::Hevc, Codec::Av1].into_iter().find(|c| *c as u8 == n)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "t", rename_all = "snake_case")]
+pub enum Msg {
+    // viewer -> host
+    Hello { version: u32, name: String },
+    /// Pair using the one-time code; `proof` shows knowledge of its secret.
+    Pair { proof: String },
+    /// `codecs` lists what the viewer decodes in hardware. H.264 always works.
+    Connect { codecs: Vec<Codec> },
+    /// The viewer could not decode this after all.
+    CodecFailed { codec: Codec },
+    /// One video frame was consumed; lets the host send another.
+    Ack,
+    Keyframe,
+    RequestControl,
+    ReleaseControl,
+    Input { e: InputEvent },
+    // host -> viewer
+    PairProof { proof: String },
+    Paired { name: String },
+    Accepted { name: String, android: bool },
+    Control { on: bool },
+    ControlDenied,
+    Paused { on: bool },
+    Ended { reason: String },
+}
+
+/// Coordinates are 0..=65535 across the shared screen.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "k", rename_all = "snake_case")]
+pub enum InputEvent {
+    Move { x: u16, y: u16 },
+    Button { x: u16, y: u16, button: u8, down: bool },
+    Wheel { x: u16, y: u16, dx: i16, dy: i16 },
+    /// A full key tap with modifiers, so a dropped connection cannot leave a key held.
+    Key { key: String, ctrl: bool, alt: bool, shift: bool, win: bool },
+    Text { s: String },
+    /// Generated on the host when control ends.
+    ReleaseAll,
+}
+
+/// One encoded picture: Annex B for H.264 and HEVC, OBUs for AV1.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Frame {
+    pub key: bool,
+    pub codec: Codec,
+    pub width: u16,
+    pub height: u16,
+    pub data: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum Packet {
+    Msg(Msg),
+    Video(Frame),
+}
+
+pub async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, m: &Msg) -> Result<()> {
+    let body = serde_json::to_vec(m)?;
+    w.write_u32(body.len() as u32 + 1).await?;
+    w.write_u8(0).await?;
+    w.write_all(&body).await?;
+    w.flush().await?;
+    Ok(())
+}
+
+pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, f: &Frame) -> Result<()> {
+    w.write_u32(f.data.len() as u32 + 7).await?;
+    w.write_u8(1).await?;
+    w.write_u8(f.key as u8).await?;
+    w.write_u8(f.codec as u8).await?;
+    w.write_u16(f.width).await?;
+    w.write_u16(f.height).await?;
+    w.write_all(&f.data).await?;
+    w.flush().await?;
+    Ok(())
+}
+
+pub async fn read<R: AsyncRead + Unpin>(r: &mut R, limit: usize) -> Result<Packet> {
+    let len = r.read_u32().await? as usize;
+    if len == 0 || len > limit {
+        bail!("invalid message length");
+    }
+    let mut buf = vec![0; len];
+    r.read_exact(&mut buf).await?;
+    match buf[0] {
+        0 => Ok(Packet::Msg(serde_json::from_slice(&buf[1..])?)),
+        1 if len >= 7 => Ok(Packet::Video(Frame {
+            key: buf[1] != 0,
+            codec: Codec::from_u8(buf[2]).ok_or_else(|| anyhow::anyhow!("unknown codec"))?,
+            width: u16::from_be_bytes([buf[3], buf[4]]),
+            height: u16::from_be_bytes([buf[5], buf[6]]),
+            data: buf.split_off(7),
+        })),
+        _ => bail!("invalid message"),
+    }
+}
+
+pub async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> Result<Msg> {
+    match read(r, HOST_LIMIT).await? {
+        Packet::Msg(m) => Ok(m),
+        Packet::Video(_) => bail!("unexpected video"),
+    }
+}

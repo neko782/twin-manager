@@ -1,0 +1,242 @@
+//! Finds, downloads and checks new versions. Installing differs per system and is done by the apps.
+//!
+//! A release has a small list of its files (`update.json`), signed with an ML-DSA-87 key that is not
+//! kept on the server. The web server and its TLS are therefore not trusted: the worst they can do is
+//! hold an update back.
+use anyhow::{Context, Result, bail, ensure};
+use aws_lc_rs::{digest, signature};
+use data_encoding::HEXLOWER;
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, io::Write, path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
+
+pub const RELEASES: &str = "https://github.com/neko782/twin-manager/releases";
+pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
+const KEY: &[u8] = include_bytes!("update.pub");
+/// Keeps these signatures from ever meaning anything elsewhere.
+const CONTEXT: &[u8] = b"twin-manager update list v1\0";
+const MAX_SIZE: u64 = 400 << 20;
+
+const FILE: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    Some("twin-manager-linux")
+} else if cfg!(all(windows, target_arch = "x86_64")) {
+    Some("twin-manager-windows.exe")
+} else if cfg!(all(target_os = "android", target_arch = "aarch64")) {
+    Some("twin-manager-android.apk")
+} else {
+    None
+};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct File {
+    pub size: u64,
+    pub sha384: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct List {
+    pub version: String,
+    pub notes: String,
+    pub files: BTreeMap<String, File>,
+}
+
+fn parse(v: &str) -> Option<[u32; 3]> {
+    let p = v.split('.').map(|n| n.bytes().all(|b| b.is_ascii_digit()).then(|| n.parse().ok()).flatten()).collect::<Option<Vec<_>>>()?;
+    p.try_into().ok()
+}
+
+pub fn sign(pkcs8: &[u8], list: &[u8]) -> Result<Vec<u8>> {
+    let k = signature::PqdsaKeyPair::from_pkcs8(&signature::ML_DSA_87_SIGNING, pkcs8).context("not a signing key")?;
+    let mut out = vec![0; k.algorithm().signature_len()];
+    let n = k.sign(&[CONTEXT, list].concat(), &mut out)?;
+    out.truncate(n);
+    Ok(out)
+}
+
+/// The list, if it is genuine and newer than `current`.
+pub fn check(key: &[u8], list: &[u8], sig: &[u8], current: &str) -> Result<Option<List>> {
+    signature::UnparsedPublicKey::new(&signature::ML_DSA_87, key)
+        .verify(&[CONTEXT, list].concat(), sig)
+        .ok()
+        .context("The update is not signed by Twin Manager's key")?;
+    let l: List = serde_json::from_slice(list)?;
+    let (new, old) = (parse(&l.version).context("bad version")?, parse(current).context("bad version")?);
+    Ok((new > old).then_some(l))
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum State {
+    /// Nothing newer is known.
+    None,
+    Available { version: String, notes: String },
+    Downloading { version: String, percent: u8 },
+    /// Downloaded and checked; the app can install it.
+    Ready { version: String, path: PathBuf },
+    Failed { version: String, error: String },
+}
+
+pub struct Updater {
+    rt: tokio::runtime::Handle,
+    dir: PathBuf,
+    found: Mutex<Option<List>>,
+    state: Mutex<State>,
+    changed: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Updater {
+    /// Looks for updates now and twice a day. Development builds never look.
+    pub fn new(rt: tokio::runtime::Handle, data: &Path, changed: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+        let u = Arc::new(Self { rt: rt.clone(), dir: data.join("update"), found: Mutex::new(None), state: Mutex::new(State::None), changed: Box::new(changed) });
+        // Whatever was left from last time is either installed or old.
+        let _ = std::fs::remove_dir_all(&u.dir);
+        if let (Some(file), false) = (FILE, cfg!(debug_assertions)) {
+            let weak = Arc::downgrade(&u);
+            rt.spawn(async move {
+                loop {
+                    let found = find(file).await;
+                    let Some(u) = weak.upgrade() else { return };
+                    // Being offline is normal, so a failed look stays silent.
+                    let ok = found.is_ok();
+                    if let Ok(Some(l)) = found && matches!(u.state(), State::None | State::Available { .. }) {
+                        let s = State::Available { version: l.version.clone(), notes: l.notes.clone() };
+                        *u.found.lock().unwrap() = Some(l);
+                        u.set(s);
+                    }
+                    drop(u);
+                    tokio::time::sleep(Duration::from_secs(if ok { 12 * 3600 } else { 600 })).await;
+                }
+            });
+        }
+        u
+    }
+
+    pub fn state(&self) -> State {
+        self.state.lock().unwrap().clone()
+    }
+
+    fn set(&self, s: State) {
+        let mut now = self.state.lock().unwrap();
+        if *now != s {
+            *now = s;
+            drop(now);
+            (self.changed)();
+        }
+    }
+
+    pub fn failed(&self, error: &str) {
+        let version = self.found.lock().unwrap().as_ref().map(|l| l.version.clone()).unwrap_or_default();
+        self.set(State::Failed { version, error: error.into() });
+    }
+
+    /// Downloads the update that was found. Ends in `Ready` or `Failed`.
+    pub fn download(self: &Arc<Self>) {
+        if !matches!(self.state(), State::Available { .. } | State::Failed { .. }) {
+            return;
+        }
+        let (Some(l), Some(name)) = (self.found.lock().unwrap().clone(), FILE) else { return };
+        self.set(State::Downloading { version: l.version.clone(), percent: 0 });
+        let u = self.clone();
+        self.rt.spawn(async move {
+            match u.fetch(&l, name).await {
+                Ok(path) => u.set(State::Ready { version: l.version, path }),
+                Err(e) => u.failed(&format!("{e:#}")),
+            }
+        });
+    }
+
+    async fn fetch(&self, l: &List, name: &str) -> Result<PathBuf> {
+        let want = l.files.get(name).context("This version has no file for this system")?;
+        ensure!(want.size <= MAX_SIZE, "The update is too large");
+        std::fs::create_dir_all(&self.dir)?;
+        let path = self.dir.join(name);
+        let mut out = std::fs::File::create(&path)?;
+        let mut r = client()?.get(format!("{RELEASES}/download/v{}/{name}", l.version)).send().await?.error_for_status()?;
+        let (mut hash, mut size) = (digest::Context::new(&digest::SHA384), 0);
+        while let Some(part) = r.chunk().await.context("The download was interrupted")? {
+            size += part.len() as u64;
+            ensure!(size <= want.size, "The downloaded file is not the signed one");
+            hash.update(&part);
+            out.write_all(&part)?;
+            self.set(State::Downloading { version: l.version.clone(), percent: (size * 100 / want.size.max(1)) as u8 });
+        }
+        out.sync_all()?;
+        if size != want.size || HEXLOWER.encode(hash.finish().as_ref()) != want.sha384 {
+            let _ = std::fs::remove_file(&path);
+            bail!("The downloaded file is not the signed one");
+        }
+        Ok(path)
+    }
+}
+
+fn client() -> Result<reqwest::Client> {
+    let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    let tls = rustls::ClientConfig::builder_with_provider(crate::secure::outer_provider())
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(reqwest::Client::builder()
+        .tls_backend_preconfigured(tls)
+        .https_only(true)
+        .user_agent("twin-manager")
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(30))
+        .build()?)
+}
+
+async fn small(c: &reqwest::Client, name: &str) -> Result<Vec<u8>> {
+    let mut r = c.get(format!("{RELEASES}/latest/download/{name}")).send().await?.error_for_status()?;
+    let mut all = vec![];
+    while let Some(p) = r.chunk().await? {
+        all.extend_from_slice(&p);
+        ensure!(all.len() < 64 << 10, "too large");
+    }
+    Ok(all)
+}
+
+async fn find(file: &str) -> Result<Option<List>> {
+    let c = client()?;
+    let (list, sig) = (small(&c, "update.json").await?, small(&c, "update.sig").await?);
+    Ok(check(KEY, &list, &sig, CURRENT)?.filter(|l| l.files.contains_key(file)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use signature::KeyPair;
+
+    fn key() -> (Vec<u8>, Vec<u8>) {
+        let private = crate::secure::generate_identity().unwrap();
+        let k = signature::PqdsaKeyPair::from_pkcs8(&signature::ML_DSA_87_SIGNING, &private).unwrap();
+        (private, k.public_key().as_ref().to_vec())
+    }
+    fn list(version: &str) -> Vec<u8> {
+        serde_json::to_vec(&List { version: version.into(), notes: String::new(), files: BTreeMap::new() }).unwrap()
+    }
+
+    #[test]
+    fn only_genuine_and_newer_updates() {
+        let (private, public) = key();
+        let l = list("0.10.0");
+        let s = sign(&private, &l).unwrap();
+        assert!(check(&public, &l, &s, "0.9.3").unwrap().is_some());
+        assert!(check(&public, &l, &s, "0.10.0").unwrap().is_none());
+        assert!(check(&public, &l, &s, "1.0.0").unwrap().is_none());
+        // Changed list, changed signature, someone else's key.
+        assert!(check(&public, &list("0.11.0"), &s, "0.9.3").is_err());
+        let mut bad = s.clone();
+        bad[100] ^= 1;
+        assert!(check(&public, &l, &bad, "0.9.3").is_err());
+        assert!(check(&public, &l, &[], "0.9.3").is_err());
+        assert!(check(&key().1, &l, &s, "0.9.3").is_err());
+        assert!(check(KEY, &l, &s, "0.9.3").is_err());
+    }
+
+    #[test]
+    fn odd_versions_are_refused() {
+        let (private, public) = key();
+        for v in ["", "1", "1.2", "1.2.3.4", "1.2.x", "1.2.-3", "+1.2.3", "1.2.3/../..", "99999999999.0.0"] {
+            let l = list(v);
+            assert!(check(&public, &l, &sign(&private, &l).unwrap(), "0.1.0").is_err(), "{v}");
+        }
+    }
+}
