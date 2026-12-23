@@ -19,6 +19,8 @@ fn main() {
     let mut last = String::new();
     for _ in 0..900 {
         let s = h.status();
+        // Another code once somebody has used the last one.
+        if s.pairing_code.is_none() && s.prompt.is_none() && s.live.is_some() { h.start_pairing(); println!("CODE {}", h.status().pairing_code.unwrap_or_default()); }
         let t = format!("enabled={} prompt={:?} live={:?}", s.enabled, s.prompt.map(|p| p.ask), s.live);
         if t != last { println!("{t}"); last = t; }
         std::thread::sleep(Duration::from_millis(50));
