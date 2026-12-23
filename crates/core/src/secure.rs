@@ -54,7 +54,7 @@ fn inner_provider() -> Arc<CryptoProvider> {
 
 /// Provider for the outer transport and the relay/discovery servers, which do not all speak
 /// ML-KEM yet. Offers no key exchange on a 256-bit curve.
-pub(crate) fn outer_provider() -> Arc<CryptoProvider> {
+fn outer_provider() -> Arc<CryptoProvider> {
     Arc::new(CryptoProvider {
         kx_groups: vec![provider::kx_group::SECP384R1MLKEM1024, provider::kx_group::SECP384R1],
         ..provider::default_provider()

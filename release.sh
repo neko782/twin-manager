@@ -26,3 +26,6 @@ git push origin HEAD "v$v"
 # A draft first, so that nobody is offered a half uploaded version.
 (cd dist && gh release create "v$v" --draft --verify-tag --title "Twin Manager $v" --notes "$notes" "${files[@]}" update.json update.sig THIRD-PARTY.txt)
 gh release edit "v$v" --draft=false --latest
+# What everyone now downloads must pass the check inside the apps.
+sleep 5
+CARGO_TARGET_DIR=target/lin cargo test -q -p twin-core --lib -- --ignored

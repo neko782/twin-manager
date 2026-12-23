@@ -29,7 +29,7 @@ Both sides need the same version of Twin Manager.
 The apps look for a new version at startup and twice a day, and offer it with a button. Nothing is downloaded
 or installed without a tap, and never during a session. Every update must be signed with an ML-DSA-87 key that is
 built into the app and is not stored on GitHub, and must be newer than the installed version. GitHub sees the IP address of
-whoever checks.
+whoever checks. Its servers only support 256-bit curves for the download itself, which is why nothing depends on that connection.
 
 On Android, the system asks for permission to install the first time. On Linux and Windows, the app must be in a
 folder you can write to.

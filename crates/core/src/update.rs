@@ -168,9 +168,11 @@ impl Updater {
     }
 }
 
+/// github.com only offers key exchange on 256-bit curves, so unlike everywhere else those are allowed
+/// here. What is downloaded is public, and only the signature decides whether it is used.
 fn client() -> Result<reqwest::Client> {
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-    let tls = rustls::ClientConfig::builder_with_provider(crate::secure::outer_provider())
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
@@ -229,6 +231,18 @@ mod tests {
         assert!(check(&public, &l, &[], "0.9.3").is_err());
         assert!(check(&key().1, &l, &s, "0.9.3").is_err());
         assert!(check(KEY, &l, &s, "0.9.3").is_err());
+    }
+
+    /// Needs the internet: `cargo test -p twin-core -- --ignored`
+    #[tokio::test]
+    #[ignore]
+    async fn published_release_is_genuine() {
+        let c = client().unwrap();
+        let (list, sig) = (small(&c, "update.json").await.unwrap(), small(&c, "update.sig").await.unwrap());
+        let l = check(KEY, &list, &sig, "0.0.0").unwrap().unwrap();
+        for f in ["twin-manager-linux", "twin-manager-windows.exe", "twin-manager-android.apk"] {
+            assert!(l.files.contains_key(f), "{f}");
+        }
     }
 
     #[test]
