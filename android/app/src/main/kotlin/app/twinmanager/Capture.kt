@@ -253,9 +253,6 @@ private class Gl {
     private var surface: android.opengl.EGLSurface? = null
     val texture: Int
     private val program: Int
-    private val corners = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).asFloatBuffer().apply {
-        put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)).position(0)
-    }
     private val matrix = FloatArray(16)
 
     init {
@@ -285,7 +282,14 @@ private class Gl {
         GLES20.glUseProgram(program)
         val p = GLES20.glGetAttribLocation(program, "p")
         GLES20.glEnableVertexAttribArray(p)
-        GLES20.glVertexAttribPointer(p, 2, GLES20.GL_FLOAT, false, 0, corners)
+        // Copied into a buffer of the driver's own. Given a pointer instead, it would keep reading memory
+        // that Android may already have reused.
+        val corners = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        corners.put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)).position(0)
+        GLES20.glGenBuffers(1, ids, 0)
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, ids[0])
+        GLES20.glBufferData(GLES20.GL_ARRAY_BUFFER, 32, corners, GLES20.GL_STATIC_DRAW)
+        GLES20.glVertexAttribPointer(p, 2, GLES20.GL_FLOAT, false, 0, 0)
     }
 
     private fun shader(type: Int, source: String) {
