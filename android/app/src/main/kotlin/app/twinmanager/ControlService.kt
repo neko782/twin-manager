@@ -1,5 +1,8 @@
 package app.twinmanager
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.graphics.Color
@@ -176,7 +179,7 @@ class ControlService : AccessibilityService() {
     }
 
     companion object {
-        var current: ControlService? = null
+        var current by mutableStateOf<ControlService?>(null) // the main screen follows it
             private set
     }
 }

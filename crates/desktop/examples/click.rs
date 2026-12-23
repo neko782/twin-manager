@@ -19,7 +19,7 @@ fn main() {
         let n: Vec<isize> = std::env::args().skip(2).map(|a| a.parse().unwrap()).collect();
         let at = windows::Win32::Foundation::LPARAM(n[1] << 16 | n[0]);
         unsafe {
-            let w = FindWindowW(None, w!("Twin Manager")).unwrap();
+            let w = FindWindowW(w!("Window Class"), w!("Twin Manager")).unwrap();
             for m in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
                 PostMessageW(Some(w), m, Default::default(), at).unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(100));

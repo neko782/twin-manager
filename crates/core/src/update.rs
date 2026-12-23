@@ -103,7 +103,7 @@ impl Updater {
                         u.set(s);
                     }
                     drop(u);
-                    tokio::time::sleep(Duration::from_secs(if ok { 12 * 3600 } else { 600 })).await;
+                    tokio::time::sleep(Duration::from_secs(if ok { 12 * 3600 } else { 60 })).await;
                 }
             });
         }

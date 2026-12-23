@@ -43,9 +43,10 @@ fun Theme(content: @Composable () -> Unit) {
 }
 
 class MainActivity : ComponentActivity() {
-    private var controlReady by mutableStateOf(false)
+    private val controlReady get() = ControlService.current != null
     private var canNotify by mutableStateOf(false)
-    private var canPopUp by mutableStateOf(false)
+    private var overlays by mutableStateOf(false)
+    private val canPopUp get() = controlReady || overlays
 
     private val notify = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
         canNotify = it
@@ -62,8 +63,7 @@ class MainActivity : ComponentActivity() {
     }
     override fun onResume() {
         super.onResume()
-        controlReady = ControlService.current != null
-        canPopUp = controlReady || Settings.canDrawOverlays(this)
+        overlays = Settings.canDrawOverlays(this)
         canNotify = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
     }
     override fun onStop() {
