@@ -4,9 +4,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import android.accessibilityservice.AccessibilityService
-import android.accessibilityservice.GestureDescription
 import android.graphics.Color
-import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.PointF
 import android.os.SystemClock
@@ -24,8 +22,7 @@ import org.json.JSONObject
  * on events the core hands out, i.e. while control is granted. It cannot read window contents.
  */
 class ControlService : AccessibilityService() {
-    private var path: MutableList<PointF>? = null
-    private var pressed = 0L
+    private val finger by lazy { Finger(this) }
     private var bar: LinearLayout? = null
     private val onStatus: (Status) -> Unit = ::showBar
 
@@ -54,23 +51,22 @@ class ControlService : AccessibilityService() {
     fun perform(e: JSONObject) {
         val kind = e.getString("k")
         if (kind == "release_all") {
-            path = null
+            finger.release()
             return
         }
         // Never operate this app: a viewer could otherwise approve its own requests.
         if (Ours.visible) {
-            path = null
+            finger.release()
             // Leaving the app is fine, otherwise control would be stuck there.
             if (kind != "key" || e.getString("key") !in setOf("Back", "HomeScreen", "Recents")) return
         }
         when (kind) {
-            "move" -> path?.add(point(e))
+            "move" -> finger.move(point(e))
             "button" -> button(e)
             "wheel" -> {
-                val p = point(e)
-                val h = resources.displayMetrics.heightPixels
-                val d = (e.getInt("dy") / 120f * h * 0.12f).coerceIn(-h * 0.35f, h * 0.35f)
-                gesture(listOf(p, PointF(p.x, (p.y + d).coerceIn(1f, screen().second - 1f))), 120)
+                val (w, h) = screen()
+                val step = h * 0.12f / 120
+                finger.scroll(point(e), -e.getInt("dx") * step, e.getInt("dy") * step, w, h)
             }
             "text" -> inputMethod?.currentInputConnection?.commitText(e.getString("s"), 1, null)
             "key" -> key(e)
@@ -87,26 +83,9 @@ class ControlService : AccessibilityService() {
         val p = point(e)
         val down = e.getBoolean("down")
         when (e.getInt("button")) {
-            0 -> if (down) {
-                path = mutableListOf(p)
-                pressed = SystemClock.uptimeMillis()
-            } else {
-                val points = path ?: return
-                path = null
-                points += p
-                gesture(points, SystemClock.uptimeMillis() - pressed)
-            }
-            1 -> if (down) gesture(listOf(p, p), 700) // right click = long press
+            0 -> if (down) finger.down(p) else finger.up(p)
+            1 -> if (down) finger.longPress(p) // right click
         }
-    }
-
-    private fun gesture(points: List<PointF>, ms: Long) {
-        val line = Path().apply {
-            moveTo(points[0].x, points[0].y)
-            points.drop(1).forEach { lineTo(it.x, it.y) }
-        }
-        val stroke = GestureDescription.StrokeDescription(line, 0, ms.coerceIn(40, 10_000))
-        dispatchGesture(GestureDescription.Builder().addStroke(stroke).build(), null, null)
     }
 
     private fun key(e: JSONObject) {

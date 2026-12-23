@@ -84,7 +84,7 @@ What this does not protect against:
 ## Limits
 
 - Windows shares the main monitor, without sound.
-- On Android a drag is performed when the mouse button is released, not live. Apps that block screenshots appear black.
+- On Android, drags follow the mouse live but slightly behind, and only one finger is possible. Apps that block screenshots appear black.
 - Files and clipboard contents are not transferred.
 
 ## Build
