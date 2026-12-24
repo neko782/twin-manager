@@ -1,8 +1,8 @@
 //! The device being shared. Every permission check happens here, against local state, so the
 //! switches take effect immediately whatever the network or the viewer is doing.
-use crate::{clean_name, proto::*, rate::Rate, secure::{self, PairCode}, store::{Device, Store}};
-use anyhow::{Result, bail};
-use iroh::{Endpoint, EndpointAddr, endpoint::Connection};
+use crate::{clean_name, proto::*, rate::Rate, secure::{self, PairCode}, store::{Device, Store}, tunnel::{self, Relay}};
+use anyhow::{Result, bail, ensure};
+use iroh::{Endpoint, EndpointAddr, endpoint::{Connection, ConnectionError}};
 use serde::Serialize;
 use std::{
     collections::{HashMap, VecDeque},
@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use tokio_util::task::AbortOnDropHandle;
 
 const PAIR_TTL: Duration = Duration::from_secs(10 * 60);
 const PROMPT_TTL: Duration = Duration::from_secs(45);
@@ -515,7 +516,7 @@ impl Host {
                 self.changed();
                 let proof = code.prove(tls, true)?;
                 write_msg(tls, &Msg::PairProof { proof }).await?;
-                if !self.ask(Ask::Pair, &key, &name, &secure::compare_number(tls)?, conn).await? {
+                if !self.ask(Ask::Pair, &key, &name, &secure::compare_number(tls)?, conn.closed()).await? {
                     bail!("Pairing was declined");
                 }
                 {
@@ -529,7 +530,7 @@ impl Host {
                 self.changed();
                 write_msg(tls, &Msg::Paired { name: self.name.clone() }).await
             }
-            Msg::Connect { codecs } => {
+            Msg::Connect { codecs, relay } => {
                 // Use the name saved at pairing, not whatever is claimed now.
                 let name = match self.lock().store.find(&key) {
                     Some(d) => d.name.clone(),
@@ -538,17 +539,35 @@ impl Host {
                 if self.lock().session.is_some() {
                     bail!("Another device is already connected");
                 }
-                if !self.ask(Ask::View, &key, &name, "", conn).await? {
+                // Meanwhile, so that it costs no time after the answer.
+                let tunnel = relay.map(|r| AbortOnDropHandle::new(tokio::spawn(self.clone().tunnel(r, key.clone()))));
+                if !self.ask(Ask::View, &key, &name, "", conn.closed()).await? {
                     bail!("The request was declined");
                 }
-                self.session(conn, tls, key, name, codecs, run).await
+                let mut old = None;
+                if let Some(t) = tunnel && let Ok(Ok(new)) = t.await {
+                    timed(write_msg(tls, &Msg::Switch)).await?;
+                    // Kept open, or the viewer might lose the message.
+                    old = Some(std::mem::replace(tls, new));
+                }
+                self.session(conn, tls, key, name, codecs, run, old.is_some()).await
             }
             _ => bail!("Unexpected request"),
         }
     }
 
+    /// Reaches the same viewer through Cloudflare. It has to prove its identity again there.
+    async fn tunnel(self: Arc<Self>, relay: Relay, key: String) -> Result<secure::Stream> {
+        let identity = self.lock().store.identity_key()?;
+        tokio::time::timeout(Duration::from_secs(20), async {
+            let s = secure::accept_over(tunnel::dial_patiently(&relay, self.online).await?, &identity).await?;
+            ensure!(secure::peer_key(&s)? == key, "someone else answered");
+            Ok(s)
+        }).await?
+    }
+
     /// Shows a prompt and waits. No answer, a dropped connection or a switch turned off all mean no.
-    async fn ask(self: &Arc<Self>, ask: Ask, key: &str, peer: &str, number: &str, conn: &Connection) -> Result<bool> {
+    async fn ask(self: &Arc<Self>, ask: Ask, key: &str, peer: &str, number: &str, gone: impl Future) -> Result<bool> {
         let (tx, rx) = oneshot::channel();
         let slot = (key.to_string(), ask as u8);
         let id = {
@@ -572,7 +591,7 @@ impl Host {
         let (yes, answered) = tokio::select! {
             r = rx => (r == Ok(true), true),
             _ = tokio::time::sleep(PROMPT_TTL) => (false, true),
-            _ = conn.closed() => (false, false),
+            _ = gone => (false, false),
         };
         let mut s = self.lock();
         if s.prompt.as_ref().is_some_and(|p| p.id == id) {
@@ -587,7 +606,8 @@ impl Host {
         Ok(ok)
     }
 
-    async fn session(self: &Arc<Self>, conn: &Connection, tls: &mut secure::Stream, key: String, peer: String, theirs: Vec<Codec>, run: u64) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    async fn session(self: &Arc<Self>, conn: &Connection, tls: &mut secure::Stream, key: String, peer: String, theirs: Vec<Codec>, run: u64, tunneled: bool) -> Result<()> {
         let (tx, mut frames) = mpsc::unbounded_channel();
         let mut version = self.subscribe();
         let id = {
@@ -613,7 +633,7 @@ impl Host {
             id
         };
         self.changed();
-        let r = self.session_loop(conn, tls, id, &key, &peer, &mut frames, &mut version).await;
+        let r = self.session_loop(conn, tls, id, &key, &peer, &mut frames, &mut version, tunneled).await;
         {
             let mut s = self.lock();
             if s.session.as_ref().is_some_and(|x| x.id == id) {
@@ -627,19 +647,21 @@ impl Host {
     #[allow(clippy::too_many_arguments)]
     async fn session_loop(
         self: &Arc<Self>, conn: &Connection, tls: &mut secure::Stream, id: u64, key: &str, peer: &str,
-        frames: &mut mpsc::UnboundedReceiver<Frame>, version: &mut watch::Receiver<u64>,
+        frames: &mut mpsc::UnboundedReceiver<Frame>, version: &mut watch::Receiver<u64>, tunneled: bool,
     ) -> Result<()> {
         write_msg(tls, &Msg::Accepted { name: self.name.clone(), android: self.android }).await?;
         let (mut r, mut w) = tokio::io::split(tls);
         let (denied_tx, mut denied) = mpsc::channel::<()>(4);
         // Separate from writing: acknowledgements and input must not wait behind a large frame.
         let reader = async {
-            while let Ok(m) = read_msg(&mut r).await {
-                self.message(m, id, key, peer, conn, &denied_tx);
+            while let Ok(m) = tunnel::alive(tunneled, read_msg(&mut r)).await {
+                self.message(m, id, key, peer, (!tunneled).then_some(conn), &denied_tx);
             }
         };
         let main = async {
             let (mut control, mut paused) = (false, false);
+            let mut ping = tokio::time::interval(tunnel::PING);
+            ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 let now = self.lock().session.as_ref().filter(|x| x.id == id).map(|x| (x.control, x.paused));
                 let Some((c, p)) = now else { bail!("{}", self.lock().message) };
@@ -665,13 +687,20 @@ impl Host {
                             x.need_key = true;
                         }
                     }
+                    _ = ping.tick(), if tunneled => timed(write_msg(&mut w, &Msg::Ping)).await?,
                 }
             }
         };
-        tokio::select! { r = main => r, _ = reader => Ok(()) }
+        // The first connection only matters if the viewer hangs up on it; the tunnel can outlive it.
+        let left = async {
+            if !tunneled || !matches!(conn.closed().await, ConnectionError::ApplicationClosed(_)) {
+                std::future::pending::<()>().await
+            }
+        };
+        tokio::select! { r = main => r, _ = reader => Ok(()), _ = left => Ok(()) }
     }
 
-    fn message(self: &Arc<Self>, m: Msg, id: u64, key: &str, peer: &str, conn: &Connection, denied: &mpsc::Sender<()>) {
+    fn message(self: &Arc<Self>, m: Msg, id: u64, key: &str, peer: &str, conn: Option<&Connection>, denied: &mpsc::Sender<()>) {
         let mut s = self.lock();
         let allow = s.store.allow_control();
         let Some(x) = s.session.as_mut().filter(|x| x.id == id) else { return };
@@ -706,10 +735,17 @@ impl Host {
                     let _ = denied.try_send(());
                     return;
                 }
-                let (h, key, peer, conn, denied) = (self.clone(), key.to_string(), peer.to_string(), conn.clone(), denied.clone());
+                let (h, key, peer, conn, denied) = (self.clone(), key.to_string(), peer.to_string(), conn.cloned(), denied.clone());
                 tokio::spawn(async move {
                     let mut granted = false;
-                    if h.ask(Ask::Control, &key, &peer, "", &conn).await.unwrap_or(false) {
+                    // Without a connection to watch, the end of the session takes the prompt away.
+                    let gone = async {
+                        match conn {
+                            Some(c) => { c.closed().await; }
+                            None => std::future::pending().await,
+                        }
+                    };
+                    if h.ask(Ask::Control, &key, &peer, "", gone).await.unwrap_or(false) {
                         let mut s = h.lock();
                         let allow = s.store.allow_control();
                         if let Some(x) = s.session.as_mut().filter(|x| x.id == id && allow) {

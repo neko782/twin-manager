@@ -1,4 +1,5 @@
 //! Test helper: pairs, watches, asks for control, types, and saves what it saw as PPM images.
+//! With CLOUDFLARE set, the session goes through a tunnel.
 //! Usage: probe <data dir> <code, or - for the last paired device> <output prefix, or pair-only> [command file]
 //! The command file is followed like `tail -f`: `save NAME`, or a protocol message as JSON.
 #[cfg(not(windows))]
@@ -20,6 +21,11 @@ pub async fn main() {
     println!("paired with {} in {:?}", d.name, t.elapsed());
     if a[3] == "pair-only" {
         return;
+    }
+    if std::env::var_os("CLOUDFLARE").is_some() {
+        v.set_cloudflare(&tokio::runtime::Handle::current(), true, || {}).unwrap();
+        while !matches!(v.tunnel(), Some(twin_core::tunnel::State::Ready(_))) { tokio::time::sleep(Duration::from_millis(100)).await }
+        println!("{:?}", v.tunnel());
     }
     let (tx, rx) = tokio::sync::mpsc::channel(64);
     let weak = tx.downgrade();

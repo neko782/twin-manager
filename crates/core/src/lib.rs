@@ -4,6 +4,7 @@ pub mod proto;
 pub mod rate;
 pub mod secure;
 pub mod store;
+pub mod tunnel;
 pub mod update;
 pub mod viewer;
 

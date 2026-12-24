@@ -1,4 +1,5 @@
 //! Wire format inside the encrypted session: `u32 length | u8 kind | body`.
+use crate::tunnel::Relay;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -32,7 +33,12 @@ pub enum Msg {
     /// Pair using the one-time code; `proof` shows knowledge of its secret.
     Pair { proof: String },
     /// `codecs` lists what the viewer decodes in hardware. H.264 always works.
-    Connect { codecs: Vec<Codec> },
+    /// `relay` asks the host to continue there instead; older hosts ignore it.
+    Connect {
+        codecs: Vec<Codec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        relay: Option<Relay>,
+    },
     /// The viewer could not decode this after all.
     CodecFailed { codec: Codec },
     /// One video frame was consumed; lets the host send another.
@@ -41,7 +47,11 @@ pub enum Msg {
     RequestControl,
     ReleaseControl,
     Input { e: InputEvent },
+    // both ways, only through a tunnel: keeps it open and notices when it is dead
+    Ping,
     // host -> viewer
+    /// Everything after this goes through the tunnel the viewer asked for.
+    Switch,
     PairProof { proof: String },
     Paired { name: String },
     Accepted { name: String, android: bool },

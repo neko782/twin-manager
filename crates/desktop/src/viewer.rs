@@ -1,11 +1,11 @@
 //! Linux window: paired devices, and the live screen with optional control.
-use crate::{AMBER, TEAL};
+use crate::{AMBER, TEAL, switch};
 use anyhow::Result;
 use eframe::egui::{self, Color32, Key, Modifiers, Pos2, Rect, RichText, vec2};
 use crate::decode::{self, Decoder};
 use std::sync::{Arc, Mutex};
 use tokio::{runtime::Handle, sync::mpsc};
-use twin_core::{proto::{Codec, InputEvent, Msg}, store::Device, viewer::{Event, Viewer}};
+use twin_core::{proto::{Codec, InputEvent, Msg}, store::Device, tunnel, viewer::{Event, Viewer}};
 
 const NOT_TEXT: [Key; 26] = [
     Key::Enter, Key::Tab, Key::Backspace, Key::Escape, Key::Insert, Key::Delete, Key::Home, Key::End, Key::PageUp, Key::PageDown,
@@ -18,6 +18,7 @@ struct Shared {
     image: Option<egui::ColorImage>,
     accepted: bool,
     android: bool,
+    cloudflare: bool,
     control: bool,
     asked: bool,
     paused: bool,
@@ -63,12 +64,17 @@ impl App {
         std::thread::spawn(move || {
             c.get_or_init(decode::hardware);
         });
+        let viewer = Viewer::new(&crate::data_dir(), &crate::device_name(), true)?;
+        if viewer.cloudflare() {
+            let ctx = cc.egui_ctx.clone();
+            viewer.set_cloudflare(&rt, true, move || ctx.request_repaint())?;
+        }
         Ok(Self {
             codecs,
             updates: crate::update::Updates::new(&rt, &cc.egui_ctx),
             rt,
             ctx: cc.egui_ctx.clone(),
-            viewer: Viewer::new(&crate::data_dir(), &crate::device_name(), true)?,
+            viewer,
             code: String::new(),
             pairing: Arc::new(Mutex::new(Pairing::Idle)),
             session: None,
@@ -93,6 +99,7 @@ impl App {
 
     fn connect(&mut self, device: Device) {
         self.note.clear();
+        let wanted = self.viewer.cloudflare();
         let (tx, rx) = mpsc::channel(256);
         let shared = Arc::new(Mutex::new(Shared::default()));
         let (v, d, s, ctx) = (self.viewer.clone(), device.clone(), shared.clone(), self.ctx.clone());
@@ -120,7 +127,8 @@ impl App {
                     send(Msg::Ack);
                     let mut s = s.lock().unwrap();
                     let by = if slot.as_ref().is_some_and(|d| d.hardware) { "graphics card" } else { "processor" };
-                    s.stream = format!("{} {}x{}, decoded by the {by}", decode::name(f.codec), f.width, f.height);
+                    let route = if s.cloudflare { ", through Cloudflare" } else { "" };
+                    s.stream = format!("{} {}x{}, decoded by the {by}{route}", decode::name(f.codec), f.width, f.height);
                     if img.is_some() && !s.paused {
                         s.image = img;
                     }
@@ -128,7 +136,13 @@ impl App {
                 let mut s = s.lock().unwrap();
                 match e {
                     Event::Video(_) => {}
-                    Event::Accepted { android, .. } => {
+                    Event::Accepted { android, cloudflare, .. } => {
+                        s.cloudflare = cloudflare;
+                        if cloudflare {
+                            s.note = "Through Cloudflare".into();
+                        } else if wanted {
+                            s.note = "Cloudflare did not work, connected the usual way".into();
+                        }
                         s.accepted = true;
                         s.android = android;
                     }
@@ -198,6 +212,26 @@ impl App {
             ui.label("They should only accept if their screen shows this same number:");
             ui.label(RichText::new(n).monospace().size(28.0).strong());
         }
+        ui.add_space(16.0);
+        ui.label(RichText::new("Connection").strong());
+        let state = self.viewer.tunnel();
+        ui.horizontal(|ui| {
+            let on = state.is_some();
+            if switch(ui, on, true, "Go through Cloudflare").clicked() {
+                let ctx = self.ctx.clone();
+                if let Err(e) = self.viewer.set_cloudflare(&self.rt, !on, move || ctx.request_repaint()) {
+                    self.note = e.to_string();
+                }
+            }
+            ui.label("Go through Cloudflare");
+        });
+        match state {
+            None => ui.label(RichText::new("For when the usual connection is slow or blocked. Cloudflare only passes on encrypted data and cannot see your screens. Uses cloudflared, which is downloaded once (39 MB) if it is not installed.").weak()),
+            Some(tunnel::State::Downloading(p)) => ui.label(format!("Downloading cloudflared… {p}%")),
+            Some(tunnel::State::Starting) => ui.label("Starting the tunnel…"),
+            Some(tunnel::State::Ready(_)) => ui.label(RichText::new("Ready. New sessions go through Cloudflare, encrypted from device to device.").color(TEAL)),
+            Some(tunnel::State::Failed(e)) => ui.label(RichText::new(format!("No tunnel, trying again: {e}. Sessions connect the usual way until then.")).color(AMBER)),
+        };
         if let Some(d) = self.remove.clone() {
             let m = egui::Modal::new(egui::Id::unique("remove")).show(ui.ctx(), |ui| {
                 ui.label(format!("Remove {}? You will need a new pairing code to watch it again.", d.name));

@@ -1,6 +1,6 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
-use twin_core::{host::{Ask, Host, Status}, proto::*, store::Device, viewer::{Event, Viewer}};
+use twin_core::{host::{Ask, Host, Status}, proto::*, secure, store::Device, tunnel, viewer::{Event, Viewer}};
 
 fn dir(n: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("twin-test-{}-{n}", std::process::id()));
@@ -75,14 +75,79 @@ fn frame(key: bool, n: u8) -> Frame { Frame { key, codec: Codec::Hevc, width: 4,
 fn click() -> Msg { Msg::Input { e: InputEvent::Button { x: 1, y: 2, button: 0, down: true } } }
 fn input(h: &Host) -> Option<InputEvent> { h.next_input(Duration::from_millis(400)) }
 
+fn cloudflare(v: &Viewer) {
+    v.set_cloudflare(&tokio::runtime::Handle::current(), true, || {}).unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn full_session() {
     let (h, v, d) = paired("full").await;
+    full(h, v, d, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn full_session_through_a_tunnel() {
+    let (h, v, d) = paired("tun").await;
+    cloudflare(&v);
+    full(h, v, d, true).await;
+}
+
+/// Asks to continue in a tunnel where `who` answers, and returns the host's first reply.
+async fn continue_with(h: &Host, viewer: &str, who: &[u8]) -> (Msg, bool) {
+    let store = twin_core::store::Store::open(&std::env::temp_dir().join(format!("twin-test-{}-{viewer}", std::process::id()))).unwrap();
+    let t = tunnel::Tunnel::start(&tokio::runtime::Handle::current(), &std::env::temp_dir(), false, || {}).unwrap();
+    let e = t.expect().await.unwrap();
+    let ep = secure::endpoint(store.route_key().unwrap(), false, false).await.unwrap();
+    let conn = ep.connect(h.address().unwrap(), secure::ALPN).await.unwrap();
+    let mut tls = secure::dial(&conn, &store.identity_key().unwrap()).await.unwrap();
+    write_msg(&mut tls, &Msg::Hello { version: VERSION, name: "x".into() }).await.unwrap();
+    write_msg(&mut tls, &Msg::Connect { codecs: vec![], relay: Some(e.relay.clone()) }).await.unwrap();
+    // Reached the end of the handshake, so it was refused because of who answered.
+    let s = secure::dial_over(e.arrive().await.unwrap(), who).await;
+    answer(h, Ask::View, true).await;
+    (read_msg(&mut tls).await.unwrap(), s.is_ok())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_else_in_the_tunnel_is_refused() {
+    let (h, _v, _d) = paired("else").await;
+    let stranger = secure::generate_identity().unwrap();
+    let (reply, handshake) = continue_with(&h, "else-v", &stranger).await;
+    assert!(handshake && matches!(reply, Msg::Accepted { .. }), "{reply:?}");
+    let (h, _v, _d) = paired("same").await;
+    let own = twin_core::store::Store::open(&std::env::temp_dir().join(format!("twin-test-{}-same-v", std::process::id()))).unwrap().identity_key().unwrap();
+    assert_eq!(continue_with(&h, "same-v", &own).await.0, Msg::Switch);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tunnel_disconnects_and_declines() {
+    let (h, v, d) = paired("tleave").await;
+    cloudflare(&v);
+    let mut w = Watch::start(&h, &v, &d);
+    answer(&h, Ask::View, true).await;
+    assert!(matches!(w.next().await, Event::Accepted { cloudflare: true, .. }));
+    w.send(Msg::RequestControl).await;
+    until(&h, "prompt", |s| s.prompt.is_some()).await;
+    // Switching it off only counts for later sessions.
+    v.set_cloudflare(&tokio::runtime::Handle::current(), false, || {}).unwrap();
+    let id = h.status().live.unwrap().id;
+    assert!(h.push_frame(id, frame(true, 1)));
+    assert!(matches!(w.next().await, Event::Video(_)));
+    w.tx = None;
+    let s = until(&h, "gone", |s| s.live.is_none()).await;
+    assert!(s.prompt.is_none(), "stale control prompt left behind");
+    cloudflare(&v);
+    let mut w = Watch::start(&h, &v, &d);
+    answer(&h, Ask::View, false).await;
+    assert_eq!(w.ended().await, "The request was declined");
+}
+
+async fn full(h: Arc<Host>, v: Arc<Viewer>, d: Device, tunneled: bool) {
     let mut w = Watch::start(&h, &v, &d);
     let s = until(&h, "view prompt", |s| s.prompt.is_some()).await;
     assert!(s.live.is_none(), "nothing may be live before consent");
     answer(&h, Ask::View, true).await;
-    assert!(matches!(w.next().await, Event::Accepted { .. }));
+    assert!(matches!(w.next().await, Event::Accepted { cloudflare, .. } if cloudflare == tunneled));
     let id = until(&h, "live", |s| s.live.is_some()).await.live.unwrap().id;
 
     // Video; frames before the first keyframe are withheld.

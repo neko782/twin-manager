@@ -5419,8 +5419,11 @@ version = "0.2.5"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
+ "bytes",
  "data-encoding",
+ "futures-util",
  "iroh",
+ "libc",
  "reqwest",
  "rustls",
  "rustls-webpki",
@@ -5428,6 +5431,8 @@ dependencies = [
  "serde_json",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
+ "tokio-websockets",
  "webpki-roots",
 ]
 

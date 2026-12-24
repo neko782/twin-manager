@@ -1,13 +1,15 @@
 //! The device that watches.
-use crate::{clean_name, proto::*, secure::{self, PairCode}, store::{Device, Store}};
+use crate::{clean_name, proto::*, secure::{self, PairCode}, store::{Device, Store}, tunnel::{self, Tunnel}};
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
-use std::{path::Path, sync::{Arc, Mutex}, time::Duration};
+use std::{path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
 use tokio::sync::mpsc;
+use tokio_util::task::AbortOnDropHandle;
 
 #[derive(Debug)]
 pub enum Event {
-    Accepted { name: String, android: bool },
+    /// `cloudflare`: through a tunnel; otherwise through iroh.
+    Accepted { name: String, android: bool, cloudflare: bool },
     Control(bool),
     ControlDenied,
     Paused(bool),
@@ -18,19 +20,35 @@ pub enum Event {
 pub struct Viewer {
     name: String,
     online: bool,
+    dir: PathBuf,
+    tunnel: Mutex<Option<Arc<Tunnel>>>,
     store: Mutex<Store>,
     endpoint: tokio::sync::OnceCell<Endpoint>,
 }
 
 impl Viewer {
     pub fn new(dir: &Path, name: &str, online: bool) -> Result<Arc<Self>> {
-        Ok(Arc::new(Self { name: clean_name(name), online, store: Mutex::new(Store::open(dir)?), endpoint: Default::default() }))
+        Ok(Arc::new(Self { name: clean_name(name), online, dir: dir.into(), tunnel: Mutex::default(), store: Mutex::new(Store::open(dir)?), endpoint: Default::default() }))
     }
     pub fn devices(&self) -> Vec<Device> {
         self.store.lock().unwrap().devices().to_vec()
     }
     pub fn remove(&self, key: &str) -> Result<()> {
         self.store.lock().unwrap().remove(key)
+    }
+
+    /// Whether sessions should go through Cloudflare. Remembered, but [`Self::set_cloudflare`] has to start it.
+    pub fn cloudflare(&self) -> bool {
+        self.store.lock().unwrap().cloudflare()
+    }
+    /// A session that is already running keeps its tunnel.
+    pub fn set_cloudflare(&self, rt: &tokio::runtime::Handle, on: bool, changed: impl Fn() + Send + Sync + 'static) -> Result<()> {
+        let mut t = self.tunnel.lock().unwrap();
+        *t = if on { Some(Arc::new(Tunnel::start(rt, &self.dir, self.online, changed)?)) } else { None };
+        self.store.lock().unwrap().set_cloudflare(on)
+    }
+    pub fn tunnel(&self) -> Option<tunnel::State> {
+        self.tunnel.lock().unwrap().as_ref().map(|t| t.state())
     }
 
     async fn open(&self, to: EndpointAddr) -> Result<(iroh::endpoint::Connection, secure::Stream)> {
@@ -88,16 +106,56 @@ impl Viewer {
             Some(a) => a,
             None => device.address.parse::<EndpointId>()?.into(),
         };
-        let (conn, mut tls) = self.open(to).await?;
+        // Before connecting: the other device does not wait for this.
+        let tunnel = self.tunnel.lock().unwrap().clone();
+        let expected = match &tunnel {
+            Some(t) => t.expect().await,
+            None => None,
+        };
+        let (conn, tls) = self.open(to).await?;
+        let r = self.session(tls, device, codecs, expected, out, on).await;
+        conn.close(0u32.into(), b"");
+        r
+    }
+
+    async fn session(
+        &self, mut tls: secure::Stream, device: &Device, codecs: Vec<Codec>, expected: Option<tunnel::Expected>,
+        out: &mut mpsc::Receiver<Msg>, on: &(impl Fn(Event) + Send),
+    ) -> Result<String> {
+        const LEFT: &str = "You disconnected";
+        const LOST: &str = "The connection was lost";
         ensure!(secure::peer_key(&tls)? == device.key, "This is not the device you paired with. Nothing was sent.");
-        write_msg(&mut tls, &Msg::Connect { codecs }).await?;
+        let relay = expected.as_ref().map(|e| e.relay.clone());
+        let identity = self.store.lock().unwrap().identity_key()?;
+        let key = device.key.clone();
+        let arriving = expected.map(|e| AbortOnDropHandle::new(tokio::spawn(async move {
+            let s = secure::dial_over(e.arrive().await?, &identity).await?;
+            ensure!(secure::peer_key(&s)? == key, "This is not the device you paired with. Nothing was sent.");
+            anyhow::Ok(s)
+        })));
+        write_msg(&mut tls, &Msg::Connect { codecs, relay }).await?;
+        // The UI drops its sender to disconnect.
+        let mut first = Some(tokio::select! {
+            m = read_msg(&mut tls) => m.context(LOST)?,
+            _ = async { while out.recv().await.is_some() {} } => return Ok(LEFT.into()),
+        });
+        let cloudflare = first == Some(Msg::Switch);
+        if cloudflare {
+            first = None;
+            let t = arriving.context("Unexpected reply")?;
+            tls = tokio::time::timeout(Duration::from_secs(10), t).await.context(LOST)???;
+        }
         let (mut r, mut w) = tokio::io::split(tls);
         let read = async {
             loop {
-                match read(&mut r, VIEWER_LIMIT).await.context("The connection was lost")? {
+                let p = match first.take() {
+                    Some(m) => Packet::Msg(m),
+                    None => tunnel::alive(cloudflare, read(&mut r, VIEWER_LIMIT)).await.context(LOST)?,
+                };
+                match p {
                     Packet::Video(f) => on(Event::Video(f)),
                     Packet::Msg(m) => match m {
-                        Msg::Accepted { name, android } => on(Event::Accepted { name: clean_name(&name), android }),
+                        Msg::Accepted { name, android } => on(Event::Accepted { name: clean_name(&name), android, cloudflare }),
                         Msg::Control { on: c } => on(Event::Control(c)),
                         Msg::ControlDenied => on(Event::ControlDenied),
                         Msg::Paused { on: p } => on(Event::Paused(p)),
@@ -108,14 +166,18 @@ impl Viewer {
             }
         };
         let write = async {
-            // The UI drops its sender to disconnect.
-            while let Some(m) = out.recv().await {
+            let mut ping = tokio::time::interval(tunnel::PING);
+            loop {
+                let m = tokio::select! {
+                    m = out.recv() => match m {
+                        Some(m) => m,
+                        None => return Ok(LEFT.to_string()),
+                    },
+                    _ = ping.tick(), if cloudflare => Msg::Ping,
+                };
                 write_msg(&mut w, &m).await?;
             }
-            Ok("You disconnected".to_string())
         };
-        let r = tokio::select! { r = read => r, r = write => r };
-        conn.close(0u32.into(), b"");
-        r
+        tokio::select! { r = read => r, r = write => r }
     }
 }

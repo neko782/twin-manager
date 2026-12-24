@@ -21,6 +21,9 @@ struct Data {
     identity_key: String,
     devices: Vec<Device>,
     allow_control: bool,
+    /// Viewers: move sessions through Cloudflare.
+    #[serde(default)]
+    cloudflare: bool,
 }
 
 pub struct Store {
@@ -52,6 +55,7 @@ impl Store {
                 identity_key: HEXLOWER.encode(&crate::secure::generate_identity()?),
                 devices: vec![],
                 allow_control: true,
+                cloudflare: false,
             },
         };
         s.save()?;
@@ -93,6 +97,13 @@ impl Store {
     }
     pub fn remove(&mut self, key: &str) -> Result<()> {
         self.data.devices.retain(|x| x.key != key);
+        self.save()
+    }
+    pub fn cloudflare(&self) -> bool {
+        self.data.cloudflare
+    }
+    pub fn set_cloudflare(&mut self, on: bool) -> Result<()> {
+        self.data.cloudflare = on;
         self.save()
     }
     pub fn allow_control(&self) -> bool {

@@ -1,7 +1,8 @@
 //! The encrypted channel.
 //!
-//! iroh finds the other device and moves bytes, but its device ids are Ed25519, so nothing here
-//! relies on it for secrecy or identity. Inside the iroh stream runs a second, standard TLS 1.3
+//! iroh finds the other device and moves bytes, or a Cloudflare tunnel moves them (see
+//! [`crate::tunnel`]). iroh's device ids are Ed25519 and Cloudflare ends its own HTTPS, so nothing here
+//! relies on either for secrecy or identity. Inside their streams runs a second, standard TLS 1.3
 //! session restricted to category-5 parameters:
 //!
 //! * key exchange: SecP384r1MLKEM1024 only (P-384 combined with ML-KEM-1024)
@@ -21,8 +22,8 @@ use rustls::{
     server::danger::{ClientCertVerified, ClientCertVerifier},
     sign::CertifiedKey,
 };
-use std::sync::Arc;
-use tokio::io::Join;
+use std::{pin::Pin, sync::Arc};
+use tokio::{io::{AsyncRead, AsyncWrite}, net::TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
 pub const ALPN: &[u8] = b"twin-manager/1";
@@ -31,7 +32,11 @@ const SECRET_LEN: usize = 48;
 
 const COMPARE_LABEL: &[u8] = b"EXPORTER-twin-manager-compare-v1";
 
-pub type Stream = TlsStream<Join<iroh::endpoint::RecvStream, iroh::endpoint::SendStream>>;
+/// Whatever moves the bytes. It is never trusted.
+pub trait Carrier: AsyncRead + AsyncWrite + Send {}
+impl<T: AsyncRead + AsyncWrite + Send> Carrier for T {}
+pub type Io = Pin<Box<dyn Carrier>>;
+pub type Stream = TlsStream<Io>;
 
 pub fn generate_identity() -> Result<Vec<u8>> {
     let k = signature::PqdsaKeyPair::generate(&signature::ML_DSA_87_SIGNING)?;
@@ -59,6 +64,17 @@ fn outer_provider() -> Arc<CryptoProvider> {
         kx_groups: vec![provider::kx_group::SECP384R1MLKEM1024, provider::kx_group::SECP384R1],
         ..provider::default_provider()
     })
+}
+
+/// Ordinary HTTPS to a Cloudflare server. It ends there, so it protects nothing but the outer shell.
+pub async fn outer_tls(host: &str, tcp: TcpStream) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    let mut c = ClientConfig::builder_with_provider(outer_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    c.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(TlsConnector::from(Arc::new(c)).connect(ServerName::try_from(host.to_string())?, tcp).await?)
 }
 
 /// `online` off keeps everything on local addresses (used by tests).
@@ -139,6 +155,16 @@ fn certified(identity: &[u8]) -> Result<Arc<CertifiedKey>> {
 }
 
 pub async fn dial(conn: &Connection, identity: &[u8]) -> Result<Stream> {
+    let (send, recv) = conn.open_bi().await?;
+    dial_over(Box::pin(tokio::io::join(recv, send)), identity).await
+}
+pub async fn accept(conn: &Connection, identity: &[u8]) -> Result<Stream> {
+    let (send, recv) = conn.accept_bi().await?;
+    accept_over(Box::pin(tokio::io::join(recv, send)), identity).await
+}
+
+/// The viewer's side of the session.
+pub async fn dial_over(io: Io, identity: &[u8]) -> Result<Stream> {
     let p = inner_provider();
     let mut c = ClientConfig::builder_with_provider(p.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -147,22 +173,19 @@ pub async fn dial(conn: &Connection, identity: &[u8]) -> Result<Stream> {
         .with_client_cert_resolver(Arc::new(rustls::client::AlwaysResolvesClientRawPublicKeys::new(certified(identity)?)));
     c.enable_sni = false;
     c.resumption = rustls::client::Resumption::disabled();
-    let (send, recv) = conn.open_bi().await?;
-    let s = TlsConnector::from(Arc::new(c))
-        .connect(ServerName::try_from("twin-manager")?, tokio::io::join(recv, send))
-        .await?;
+    let s = TlsConnector::from(Arc::new(c)).connect(ServerName::try_from("twin-manager")?, io).await?;
     check(TlsStream::Client(s))
 }
 
-pub async fn accept(conn: &Connection, identity: &[u8]) -> Result<Stream> {
+/// The shared device's side of the session.
+pub async fn accept_over(io: Io, identity: &[u8]) -> Result<Stream> {
     let p = inner_provider();
     let mut c = ServerConfig::builder_with_provider(p.clone())
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(Arc::new(AnyRawKey(p.signature_verification_algorithms)))
         .with_cert_resolver(Arc::new(rustls::server::AlwaysResolvesServerRawPublicKeys::new(certified(identity)?)));
     c.send_tls13_tickets = 0;
-    let (send, recv) = conn.accept_bi().await?;
-    let s = TlsAcceptor::from(Arc::new(c)).accept(tokio::io::join(recv, send)).await?;
+    let s = TlsAcceptor::from(Arc::new(c)).accept(io).await?;
     check(TlsStream::Server(s))
 }
 
@@ -227,5 +250,64 @@ impl PairCode {
     pub fn verify(&self, s: &Stream, host: bool, proof: &str) -> bool {
         let Ok((k, m)) = self.mac(s, host) else { return false };
         HEXLOWER.decode(proof.as_bytes()).is_ok_and(|p| hmac::verify(&k, &m, &p).is_ok())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Stands where Cloudflare does: passes everything on, keeps a copy, and can change a byte.
+    async fn session(change: Option<usize>) -> (Result<Vec<u8>>, Vec<u8>) {
+        let (a, a2) = tokio::io::duplex(1 << 16);
+        let (b, b2) = tokio::io::duplex(1 << 16);
+        let seen = Arc::new(Mutex::new(vec![]));
+        let copy = seen.clone();
+        tokio::spawn(async move {
+            let ((mut ar, mut aw), (mut br, mut bw)) = (tokio::io::split(a2), tokio::io::split(b2));
+            let one = async |r: &mut (dyn AsyncRead + Unpin + Send), w: &mut (dyn AsyncWrite + Unpin + Send), from_host: bool| {
+                let (mut buf, mut n) = (vec![0; 4096], 0);
+                while let Ok(l) = r.read(&mut buf).await && l > 0 {
+                    if from_host && let Some(c) = change && (n..n + l).contains(&c) {
+                        buf[c - n] ^= 1;
+                    }
+                    n += l;
+                    copy.lock().unwrap().extend(&buf[..l]);
+                    if w.write_all(&buf[..l]).await.is_err() {
+                        break;
+                    }
+                }
+            };
+            tokio::join!(one(&mut ar, &mut bw, false), one(&mut br, &mut aw, true));
+        });
+        let (viewer, host) = (generate_identity().unwrap(), generate_identity().unwrap());
+        let host = tokio::spawn(async move {
+            let mut s = accept_over(Box::pin(b), &host).await?;
+            s.write_all(&b"what is on the screen ".repeat(1000)).await?;
+            s.shutdown().await?;
+            anyhow::Ok(())
+        });
+        let got = async {
+            let mut got = vec![];
+            dial_over(Box::pin(a), &viewer).await?.read_to_end(&mut got).await?;
+            Ok(got)
+        }
+        .await;
+        host.abort();
+        let seen = seen.lock().unwrap().clone();
+        (got, seen)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn whoever_carries_it_sees_and_changes_nothing() {
+        let (got, seen) = session(None).await;
+        assert_eq!(got.unwrap(), b"what is on the screen ".repeat(1000));
+        assert!(seen.len() > 22_000 && !seen.windows(8).any(|w| b"what is on the screen ".windows(8).any(|p| p == w)));
+        // Anywhere in what the host sends: the handshake, or the picture near the end.
+        for at in [60, 3000, 12_000, 30_000] {
+            assert!(session(Some(at)).await.0.is_err(), "{at}");
+        }
     }
 }

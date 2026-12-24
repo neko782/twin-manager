@@ -162,7 +162,7 @@ impl Updater {
 const TRIES: u32 = 10;
 
 /// Slow links stall and break, so this continues where it stopped, also on a later attempt.
-async fn download(c: &reqwest::Client, url: &str, want: &File, path: &Path, pause: Duration, progress: impl Fn(u8)) -> Result<()> {
+pub(crate) async fn download(c: &reqwest::Client, url: &str, want: &File, path: &Path, pause: Duration, progress: impl Fn(u8)) -> Result<()> {
     let start = |have: &[u8]| {
         let mut h = digest::Context::new(&digest::SHA384);
         h.update(have);
@@ -203,14 +203,14 @@ async fn download(c: &reqwest::Client, url: &str, want: &File, path: &Path, paus
     out.sync_all()?;
     if size != want.size || HEXLOWER.encode(hash.finish().as_ref()) != want.sha384 {
         let _ = std::fs::remove_file(path);
-        bail!("The downloaded file is not the signed one");
+        bail!("The downloaded file is not the expected one");
     }
     Ok(())
 }
 
 /// github.com only offers key exchange on 256-bit curves, so unlike everywhere else those are allowed
 /// here. What is downloaded is public, and only the signature decides whether it is used.
-fn client(https_only: bool) -> Result<reqwest::Client> {
+pub(crate) fn client(https_only: bool) -> Result<reqwest::Client> {
     let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions()?

@@ -48,6 +48,20 @@ folder you can write to.
   Settings tile on Android, or closing the Windows app.
 - Remote input is ignored on Twin Manager itself, so a viewer cannot approve its own requests.
 
+## Through Cloudflare
+
+When the usual connection is slow or blocked, switch on **Go through Cloudflare** on Linux. Nothing has to be set up:
+no account, no domain, no open ports, and nothing to install or change on the other device.
+
+- The Linux app starts a [quick tunnel](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/)
+  with `cloudflared` and asks the other device to continue there. An installed `cloudflared` is used; otherwise one exact
+  version is downloaded once and only run if its SHA-384 matches.
+- The session stays encrypted from device to device. Cloudflare ends the HTTPS around it, as it always does, but what is
+  inside is the same TLS session as everywhere else, with the same pinned keys. It cannot read or change it.
+- iroh is still used for pairing, for asking, and to tell the other device about the tunnel. If the tunnel
+  does not work, the session runs over iroh, and the bar at the top says so.
+- Both devices need a version that knows about this. Quick tunnels are free and come without any promises from Cloudflare.
+
 ## Picture quality
 
 - Nothing is queued: a picture is only taken when the link is ready for it, so a slow link shows fewer pictures, not old ones.
@@ -70,15 +84,15 @@ Everything runs inside a TLS 1.3 session between the two devices, with a single 
 No fallback exists. The implementation is rustls with AWS-LC; no cryptography is home-made.
 
 [iroh](https://github.com/n0-computer/iroh) finds the other device, connects directly when possible and otherwise
-goes through its public relays. Its addresses are Ed25519 keys, which cannot be changed, so nothing above depends
+goes through its public relays, or [through Cloudflare](#through-cloudflare). Its addresses are Ed25519 keys, which cannot be changed, so nothing above depends
 on them: someone who broke one could disrupt or misroute a connection, not read it or pose as a paired device.
 
 What this does not protect against:
 
-- The relay and lookup servers can see both IP addresses, and when and how much data flows.
+- The relay and lookup servers, and Cloudflare if used, can see both IP addresses, and when and how much data flows.
 - Whoever gets into either computer's user account can read that device's keys (`device.json`).
 - Someone in control can do whatever the person at the device could do, apart from operating this app and,
-  on Windows, administrator prompts and the lock screen.
+  on Windows, administrator prompts, programs running as administrator and the lock screen.
 - It has had no independent security review.
 
 ## Limits
