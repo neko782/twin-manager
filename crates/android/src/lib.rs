@@ -3,7 +3,7 @@
 use jni::{JNIEnv, objects::{JByteArray, JClass, JIntArray, JObject, JShortArray, JString}, sys::{jboolean, jint, jlong, jstring}};
 use std::{cell::RefCell, path::Path, sync::{Arc, Mutex, OnceLock}, time::Duration};
 use tokio::{runtime::Runtime, sync::watch};
-use twin_core::{host::Host, proto::{Codec, Frame}, update::{self, Updater}};
+use twin_core::{host::Host, proto::{Codec, Extra, Frame}, update::{self, Updater}};
 
 struct Core {
     rt: Runtime,
@@ -91,7 +91,16 @@ pub extern "system" fn Java_app_twinmanager_Core_nDo(mut env: JNIEnv, _: JClass,
         "update" => updates.download(),
         "update_failed" => updates.failed(&arg),
         "fail" => h.fail(&arg),
-        "revoke" => h.revoke_control(),
+        // Everything, or only one thing.
+        "revoke" => match arg.as_str() {
+            "" => h.revoke_all(),
+            "control" => h.revoke_control(),
+            x => if let Some(x) = extra(x) { h.revoke(x) },
+        },
+        "allow_extra" => if let Some(x) = extra(&arg) { h.allow_extra(x, true) },
+        "forbid_extra" => if let Some(x) = extra(&arg) { h.allow_extra(x, false) },
+        // What this phone has and Android lets the app use, separated by commas.
+        "extras" => h.set_extras(&arg.split(',').filter_map(extra).collect::<Vec<_>>()),
         "pair" => h.start_pairing(),
         "cancel_pair" => h.cancel_pairing(),
         "remove" => h.remove_device(&arg),
@@ -112,16 +121,49 @@ pub extern "system" fn Java_app_twinmanager_Core_nWantsSound(_: JNIEnv, _: JClas
     CORE.get().is_some_and(|c| c.host.wants_sound(session as u64)) as jboolean
 }
 
-/// The first `n` samples of `pcm`. False: do not capture sound (any more).
+/// The first `n` samples of `pcm`. `room`: from the microphone. False: do not capture sound (any more).
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_twinmanager_Core_nSound(env: JNIEnv, _: JClass, session: jlong, pcm: JShortArray, n: jint) -> jboolean {
-    // Called fifty times a second, always from the same thread.
+pub extern "system" fn Java_app_twinmanager_Core_nSound(env: JNIEnv, _: JClass, session: jlong, room: jboolean, pcm: JShortArray, n: jint) -> jboolean {
+    // Called fifty times a second, always from the same threads.
     thread_local!(static PCM: RefCell<Vec<i16>> = const { RefCell::new(vec![]) });
     let Some(c) = CORE.get() else { return 0 };
     PCM.with_borrow_mut(|b| {
         b.resize(n.max(0) as usize, 0);
-        env.get_short_array_region(&pcm, 0, b).is_ok() && c.host.push_sound(session as u64, b)
+        env.get_short_array_region(&pcm, 0, b).is_ok() && if room != 0 { c.host.push_microphone(session as u64, b) } else { c.host.push_sound(session as u64, b) }
     }) as jboolean
+}
+
+/// Whether something besides the picture is to be on now: 0 microphone, 1 camera, 2 camera and ready for the next picture.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_twinmanager_Core_nWants(_: JNIEnv, _: JClass, session: jlong, what: jint) -> jboolean {
+    CORE.get().is_some_and(|c| match what {
+        0 => c.host.wants(session as u64, Extra::Microphone),
+        1 => c.host.wants(session as u64, Extra::Camera),
+        _ => c.host.camera_ready(session as u64),
+    }) as jboolean
+}
+
+/// A JPEG picture. False: the camera is not wanted (any more).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_twinmanager_Core_nCamera(env: JNIEnv, _: JClass, session: jlong, jpeg: JByteArray) -> jboolean {
+    let (Some(c), Ok(jpeg)) = (CORE.get(), env.convert_byte_array(&jpeg)) else { return 0 };
+    c.host.push_camera(session as u64, jpeg) as jboolean
+}
+
+/// Something that was allowed does not work.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_twinmanager_Core_nExtraFailed(mut env: JNIEnv, _: JClass, session: jlong, what: JString, why: JString) {
+    let (Some(c), Some(x)) = (CORE.get(), extra(&text(&mut env, &what))) else { return };
+    c.host.extra_failed(session as u64, x, &text(&mut env, &why));
+}
+
+fn extra(s: &str) -> Option<Extra> {
+    match s {
+        "microphone" => Some(Extra::Microphone),
+        "camera" => Some(Extra::Camera),
+        "shell" => Some(Extra::Shell),
+        _ => None,
+    }
 }
 
 /// Fills `out` with ready, paused, key, codec, bps, percent, fps. False: the session is over.

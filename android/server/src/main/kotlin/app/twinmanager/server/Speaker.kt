@@ -70,31 +70,56 @@ class Backlog(private val limit: Int) {
     }
 }
 
-/** Plays the session's sound with at most about 140 ms of delay of its own. */
-class Speaker(private val context: Context, private val session: Long) {
+/** Android's leave to be heard, for everything a session plays. */
+class Focus(context: Context) {
     private val audio = context.getSystemService(AudioManager::class.java)
-    private val usage = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build()
     /** Taken over for a moment, by a call for example. */
     @Volatile private var interrupted = false
-    @Volatile private var focus = false
+    @Volatile private var held = false
     private var refused = 0L
-    private val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).setAudioAttributes(usage).setOnAudioFocusChangeListener({
+    private val users = mutableSetOf<Any>()
+    private val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN).setAudioAttributes(USAGE).setOnAudioFocusChangeListener({
         when (it) {
             AudioManager.AUDIOFOCUS_GAIN -> interrupted = false
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> interrupted = true
             AudioManager.AUDIOFOCUS_LOSS -> {
-                focus = false
+                held = false
                 Sound.hushed = true
             }
         }
     }, Handler(Looper.getMainLooper())).build()
+
+    @Synchronized fun allowed(who: Any): Boolean {
+        users += who
+        val now = System.nanoTime()
+        if (!held && now - refused > 2_000_000_000) {
+            held = audio.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+            if (!held) refused = now
+        }
+        return held && !interrupted
+    }
+    /** Lets others play again once nobody here needs it. */
+    @Synchronized fun leave(who: Any) {
+        if (!users.remove(who) || users.isNotEmpty()) return
+        if (held) audio.abandonAudioFocusRequest(request)
+        held = false
+        interrupted = false
+    }
+
+    companion object {
+        val USAGE: AudioAttributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build()
+    }
+}
+
+/** Plays the session's sound, or with [room] the microphone there, with at most about 140 ms of delay of its own. */
+class Speaker(private val context: Context, private val session: Long, private val room: Boolean, private val focus: Focus) {
     private val unplugged = object : BroadcastReceiver() {
         override fun onReceive(c: Context, i: Intent) { Sound.hushed = true }
     }
 
     fun start() {
         Sound.hushed = false
-        thread(name = "sound") {
+        thread(name = if (room) "microphone" else "sound") {
             context.registerReceiver(unplugged, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), Context.RECEIVER_NOT_EXPORTED)
             try {
                 android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO)
@@ -103,7 +128,7 @@ class Speaker(private val context: Context, private val session: Long) {
                 Log.w("TwinManagerServer", "sound", e) // the picture goes on
             } finally {
                 track?.release()
-                silence()
+                focus.leave(this)
                 context.unregisterReceiver(unplugged)
             }
         }
@@ -116,7 +141,7 @@ class Speaker(private val context: Context, private val session: Long) {
     private fun open(): AudioTrack {
         val format = AudioFormat.Builder().setSampleRate(RATE).setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO).build()
         val least = AudioTrack.getMinBufferSize(RATE, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT)
-        return AudioTrack.Builder().setAudioAttributes(usage).setAudioFormat(format).setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+        return AudioTrack.Builder().setAudioAttributes(Focus.USAGE).setAudioFormat(format).setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .setBufferSizeInBytes(maxOf(least, 100 * MS * 4)).build().apply {
                 setBufferSizeInFrames(100 * MS)
                 // Some is collected first, so that an uneven connection does not crackle.
@@ -129,36 +154,21 @@ class Speaker(private val context: Context, private val session: Long) {
         playing = false
         written = 0
     }
-    /** Lets others play again. */
-    private fun silence() {
-        if (focus) audio.abandonAudioFocusRequest(request)
-        focus = false
-        interrupted = false
-    }
-    private fun allowed(): Boolean {
-        val now = System.nanoTime()
-        if (!focus && now - refused > 2_000_000_000) {
-            focus = audio.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-            if (!focus) refused = now
-        }
-        return focus && !interrupted
-    }
-
     private fun run() {
         val waiting = Backlog(40 * MS * 2)
         var last = 0L
         while (true) {
-            val p = Core.sound(session, if (waiting.size > 0) 5 else 50) ?: return
-            if (!Sound.on || !Sound.visible) {
+            val p = Core.sound(session, room, if (waiting.size > 0) 5 else 50) ?: return
+            if (!(if (room) !Sound.hushed else Sound.on) || !Sound.visible) {
                 waiting.clear()
                 rest()
-                silence()
+                focus.leave(this)
                 continue
             }
             val now = System.nanoTime()
             if (p.isNotEmpty()) {
                 last = now
-                if (allowed()) waiting.add(p) else {
+                if (focus.allowed(this)) waiting.add(p) else {
                     waiting.clear()
                     rest()
                 }

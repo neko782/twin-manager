@@ -17,7 +17,7 @@ pub async fn main() {
     let name = std::env::var("VIEWER_NAME").unwrap_or("Test viewer".into());
     let v = Viewer::new(a[1].as_ref(), &name, true).unwrap();
     let t = Instant::now();
-    let d = if a[2] == "-" { v.devices().pop().expect("nothing paired") } else { v.pair(&a[2], None, |n| println!("compare {n}")).await.unwrap() };
+    let d = if a[2] == "-" { v.devices().pop().expect("nothing paired") } else { v.pair(&a[2], None, |n| println!("compare {n}")).await.unwrap().remove(0) };
     println!("paired with {} in {:?}", d.name, t.elapsed());
     if a[3] == "pair-only" {
         return;

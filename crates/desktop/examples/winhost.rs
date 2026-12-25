@@ -1,5 +1,5 @@
 //! Test helper (Windows): the real overlay, capture and input code without the main window.
-//! Prints a pairing code. Prompts still have to be answered on screen.
+//! Usage: winhost <data dir> [extras]. Prints a pairing code. Prompts still have to be answered on screen.
 #[cfg(windows)]
 #[path = "../src/win/mod.rs"]
 mod win;
@@ -12,6 +12,8 @@ fn main() {
     let ready = win::start(h.clone());
     for _ in 0..100 { if ready.load(std::sync::atomic::Ordering::Relaxed) { break } std::thread::sleep(Duration::from_millis(100)); }
     assert!(ready.load(std::sync::atomic::Ordering::Relaxed), "overlay failed");
+    // `extras` as the second argument: microphone, camera and commands may be asked for.
+    if std::env::args().nth(2).is_some() { twin_core::proto::Extra::ALL.into_iter().for_each(|x| h.allow_extra(x, true)); }
     h.set_enabled(true);
     while !h.status().online { std::thread::sleep(Duration::from_millis(50)); }
     h.start_pairing();

@@ -1,12 +1,20 @@
 package app.twinmanager.server
 
+import android.graphics.Bitmap
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -17,11 +25,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
@@ -37,7 +49,12 @@ private fun Modifier.solid() = pointerInput(Unit) {}
 fun SessionScreen(s: Session, live: Live?, remote: Remote, trackpad: (Boolean) -> Unit) {
     var open by rememberSaveable(s.id) { mutableStateOf(true) }
     var keys by rememberSaveable { mutableStateOf(true) }
-    var asking by rememberSaveable(s.id) { mutableStateOf(false) }
+    /** What to ask for: "control" or one of [Extra]. */
+    var asking by rememberSaveable(s.id) { mutableStateOf<String?>(null) }
+    var commands by rememberSaveable(s.id) { mutableStateOf(false) }
+    val shell = Extra.SHELL in s.extras
+    // It was asked for to be used.
+    LaunchedEffect(shell) { commands = shell }
     var leaving by rememberSaveable(s.id) { mutableStateOf(false) }
     BackHandler { if (s.accepted) leaving = true else Core.run("disconnect") }
 
@@ -61,19 +78,25 @@ fun SessionScreen(s: Session, live: Live?, remote: Remote, trackpad: (Boolean) -
                 if (s.control && keys) KeyRow(s.android, remote)
                 Spacer(Modifier.windowInsetsBottomHeight(WindowInsets.ime))
             }
-            if (open) Bar(s, remote, keys, { keys = it }, trackpad, { asking = true }, { open = false }, { leaving = true }, Modifier.align(Alignment.TopCenter))
+            if (open) Bar(s, remote, keys, { keys = it }, trackpad, { asking = it }, { commands = true }, { open = false }, { leaving = true }, Modifier.align(Alignment.TopCenter))
             else Handle(Modifier.align(Alignment.TopEnd)) { open = true }
+            live?.camera?.let { CameraView(it, Modifier.align(Alignment.CenterEnd)) }
+            if (commands && shell) Commands(s) { commands = false }
         } else SideEffect { remote.covered = 0 }
     }
 
-    if (asking) {
+    asking?.let { what ->
         var message by rememberSaveable { mutableStateOf("") }
         AlertDialog(
-            onDismissRequest = { asking = false },
-            title = { Text("Ask for control?") },
+            onDismissRequest = { asking = null },
+            title = { Text(when (what) { Extra.MICROPHONE -> "Ask to hear the microphone?"; Extra.CAMERA -> "Ask to see the camera?"; Extra.SHELL -> "Ask to run commands?"; else -> "Ask for control?" }) },
             text = { MessageField(message) { message = it } },
-            confirmButton = { TextButton({ Core.send(s.id, "request_control") { put("message", message) }; asking = false }) { Text("Ask") } },
-            dismissButton = { TextButton({ asking = false }) { Text("Cancel") } },
+            confirmButton = { TextButton({
+                if (what == "control") Core.send(s.id, "request_control") { put("message", message) }
+                else Core.send(s.id, "request") { put("what", what).put("message", message) }
+                asking = null
+            }) { Text("Ask") } },
+            dismissButton = { TextButton({ asking = null }) { Text("Cancel") } },
         )
     }
     if (leaving) AlertDialog(
@@ -88,7 +111,7 @@ fun SessionScreen(s: Session, live: Live?, remote: Remote, trackpad: (Boolean) -
 @Composable
 private fun Bar(
     s: Session, remote: Remote, keys: Boolean, showKeys: (Boolean) -> Unit, trackpad: (Boolean) -> Unit,
-    ask: () -> Unit, hide: () -> Unit, leave: () -> Unit, modifier: Modifier,
+    ask: (String) -> Unit, commands: () -> Unit, hide: () -> Unit, leave: () -> Unit, modifier: Modifier,
 ) {
     var pad by remember { mutableStateOf(remote.trackpad) }
     val typing = WindowInsets.isImeVisible
@@ -99,7 +122,8 @@ private fun Bar(
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text(s.name, color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                val note = if (s.asked) "Waiting for an answer about control…" else s.note
+                val waiting = listOfNotNull("control".takeIf { s.asked }) + s.asking.map(::label)
+                val note = if (waiting.isNotEmpty()) "Waiting for an answer about ${waiting.joinToString(" and ").lowercase()}…" else s.note
                 if (note.isNotEmpty()) Text(note, color = Color.LightGray, style = MaterialTheme.typography.bodySmall)
             }
             TextButton(hide) { Text("Hide") }
@@ -112,8 +136,65 @@ private fun Bar(
             }
             Toggle("Sound", Sound.on) { Sound.toggle() }
             if (s.control) AssistChip({ Core.send(s.id, "release_control") }, { Text("Release control") })
-            else AssistChip(ask, { Text("Ask for control") }, enabled = !s.asked && !s.paused)
+            else AssistChip({ ask("control") }, { Text("Ask for control") }, enabled = !s.asked && !s.paused)
+            if (Extra.SHELL in s.extras) AssistChip(commands, { Text("Open commands") })
+            for (x in Extra.ALL) if (x in s.extras || x in s.offers) {
+                if (x in s.extras) AssistChip({ Core.send(s.id, "release") { put("what", x) } }, { Text("Stop ${label(x).lowercase()}") })
+                else AssistChip({ ask(x) }, { Text("Ask for ${label(x).lowercase()}") }, enabled = x !in s.asking && !s.paused)
+            }
             AssistChip(leave, { Text("Disconnect", color = MaterialTheme.colorScheme.error) })
+        }
+    }
+}
+
+private fun label(x: String) = when (x) { Extra.MICROPHONE -> "Microphone"; Extra.CAMERA -> "Camera"; else -> "Commands" }
+
+/** What the camera there sees. Tapping it makes it large or small. */
+@Composable
+private fun CameraView(b: Bitmap, modifier: Modifier) {
+    var large by rememberSaveable { mutableStateOf(false) }
+    Box(modifier.safeDrawingPadding().padding(8.dp)) {
+        Image(
+            b.asImageBitmap(), "Camera",
+            (if (large) Modifier.fillMaxSize().background(Color.Black) else Modifier.sizeIn(maxWidth = 160.dp, maxHeight = 160.dp))
+                .clip(RoundedCornerShape(12.dp)).clickable(onClickLabel = if (large) "Make it small" else "Make it large") { large = !large },
+        )
+    }
+}
+
+@Composable
+private fun Commands(s: Session, close: () -> Unit) {
+    var command by rememberSaveable { mutableStateOf("") }
+    val lines = remember(s.log) { s.log.removeSuffix("\n").lines() }
+    val at = rememberLazyListState()
+    LaunchedEffect(lines) { at.scrollToItem(lines.lastIndex) }
+    BackHandler(onBack = close)
+    val go = {
+        if (command.isNotBlank() && !s.running) {
+            Core.run("run", command)
+            command = ""
+        }
+    }
+    Column(Modifier.fillMaxSize().background(Color(0xFF111817)).solid().safeDrawingPadding().padding(12.dp), Arrangement.spacedBy(8.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("Commands on ${s.name}", Modifier.weight(1f), Color.White, fontWeight = FontWeight.Bold)
+            TextButton(close) { Text("Close") }
+        }
+        SelectionContainer(Modifier.weight(1f)) {
+            LazyColumn(Modifier.fillMaxSize(), at) {
+                items(lines) { Text(it, color = Color.LightGray, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall) }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                command, { command = it }, Modifier.weight(1f), singleLine = true,
+                label = { Text(if (s.android) "Shell command" else "PowerShell command") },
+                textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
+                keyboardOptions = KeyboardOptions(KeyboardCapitalization.None, autoCorrectEnabled = false, imeAction = ImeAction.Go),
+                keyboardActions = KeyboardActions { go() },
+            )
+            if (s.running) OutlinedButton({ Core.send(s.id, "stop_run") }) { Text("Stop") }
+            else Button(go, enabled = command.isNotBlank()) { Text("Run") }
         }
     }
 }

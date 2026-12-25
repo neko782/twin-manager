@@ -1,7 +1,11 @@
 package app.twinmanager.server
 
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
 import android.media.AudioManager
 import android.os.Bundle
+import android.os.PersistableBundle
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
@@ -12,6 +16,7 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -105,11 +110,16 @@ class MainActivity : ComponentActivity() {
             Text("Twin Manager Server", style = MaterialTheme.typography.headlineMedium)
             Core.error?.let { Text("Could not start: $it", color = MaterialTheme.colorScheme.error); return@Column }
             if (s.note.isNotEmpty()) Text(s.note, color = MaterialTheme.colorScheme.error)
-            UpdateCard(s.update, s.pairing.busy)
+            UpdateCard(s.update, s.pairing.busy || s.adding.busy)
             Devices(s.devices) { removing = it }
             HorizontalDivider()
             Pair(s.pairing)
             HorizontalDivider()
+            // The others do not know this server yet.
+            if (s.devices.any { !it.new }) {
+                AddServer(s.adding)
+                HorizontalDivider()
+            }
             Name(s)
             HorizontalDivider()
             Version(s.update)
@@ -154,7 +164,10 @@ class MainActivity : ComponentActivity() {
             MessageField(message) { message = it }
             devices.forEach { d ->
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(d.name, Modifier.weight(1f))
+                    Column(Modifier.weight(1f)) {
+                        Text(d.name)
+                        if (d.new) Hint("Asks there once to pair")
+                    }
                     TextButton({ remove(d) }) { Text("Remove") }
                     Button({ Core.connect(d.key, message) }) { Text("Ask to watch") }
                 }
@@ -168,7 +181,7 @@ class MainActivity : ComponentActivity() {
         LaunchedEffect(p.paired) { if (p.paired != null) code = "" }
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text("Pair a device", style = MaterialTheme.typography.titleMedium)
-            Text("On the other device: turn sharing on, tap “Create pairing code”, and send you the code.")
+            Text("On the other device: turn sharing on, tap “Create pairing code”, and send you the code. A code from another server adds all of its devices.")
             if (p.busy) {
                 if (p.number.isEmpty()) Text("Connecting…")
                 else {
@@ -187,6 +200,44 @@ class MainActivity : ComponentActivity() {
             p.paired?.let { Text("Paired with $it", color = MaterialTheme.colorScheme.primary) }
             p.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         }
+    }
+
+    @Composable
+    private fun AddServer(a: Adding) {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text("Add another server", style = MaterialTheme.typography.titleMedium)
+            Text("Passes your paired devices on to Twin Manager on another computer or phone, so it needs no code from each of them.")
+            when {
+                a.number.isNotEmpty() -> {
+                    Text("“${a.name}” entered the code. Only add it if its screen shows this same number:")
+                    Text(a.number, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.headlineLarge)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button({ Core.run("invite_answer", "yes") }) { Text("Add") }
+                        TextButton({ Core.run("invite_answer", "no") }) { Text("Don't add") }
+                    }
+                }
+                a.code.isNotEmpty() -> {
+                    Text("Enter this code there under “Pair a device”. It works once, for ten minutes. Only give it to someone you trust with all of your devices.")
+                    SelectionContainer { Text(a.code, fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium) }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button({ copy(a.code) }) { Text("Copy code") }
+                        TextButton({ Core.run("invite_cancel") }) { Text("Cancel") }
+                    }
+                }
+                a.busy -> LinearProgressIndicator(Modifier.fillMaxWidth())
+                else -> {
+                    a.added?.let { Text("Added $it. Each device asks once when $it first connects.", color = MaterialTheme.colorScheme.primary) }
+                    a.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    OutlinedButton({ Core.run("invite") }) { Text("Create code") }
+                }
+            }
+        }
+    }
+    private fun copy(code: String) {
+        val clip = ClipData.newPlainText("Twin Manager code", code)
+        // Keeps it out of the preview Android shows.
+        clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
+        getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
     }
 
     @Composable

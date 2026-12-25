@@ -3,7 +3,7 @@
 use crate::{AMBER, TEAL, switch, win};
 use eframe::egui::{self, Color32, RichText, Theme, vec2};
 use std::{sync::{Arc, atomic::Ordering}, time::Duration};
-use twin_core::host::{Host, Status};
+use twin_core::{host::{Host, Status}, proto::Extra};
 
 pub struct App {
     host: Arc<Host>,
@@ -253,6 +253,7 @@ impl App {
             (_, _, false, _) => (None, "Sharing is off".into(), "Nobody can connect or ask to connect."),
             (Some(l), ..) if l.paused => (Some(Color32::GRAY), "Paused".into(), "They stay connected but see and hear nothing."),
             (Some(l), ..) if l.control => (Some(AMBER), format!("{} is controlling this PC", l.peer), "Move your own mouse to interrupt."),
+            (Some(l), ..) if !l.extras.is_empty() => (Some(AMBER), format!("{} is watching your screen", l.peer), "They can do more than that:"),
             (Some(l), ..) => (Some(TEAL), format!("{} is watching your screen", l.peer), if l.sound { "They also hear what this PC plays." } else { "They cannot click or type." }),
             (None, .., false) => (None, "Connecting…".into(), "Waiting for the internet."),
             _ if s.auto_accept => (Some(AMBER), "Sharing is on".into(), "Paired devices are let in without asking you."),
@@ -281,6 +282,9 @@ impl App {
                 });
             });
             if let Some(l) = &s.live {
+                if !l.uses.is_empty() {
+                    ui.label(format!("Also using: {}", l.uses));
+                }
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui.add(main_button("Stop sharing", RED)).clicked() {
@@ -292,7 +296,20 @@ impl App {
                     if l.control && ui.button("Take back control").clicked() {
                         self.host.revoke_control();
                     }
+                    for x in &l.extras {
+                        let t = match x {
+                            Extra::Microphone => "Stop microphone",
+                            Extra::Camera => "Stop camera",
+                            Extra::Shell => "Stop commands",
+                        };
+                        if ui.button(t).clicked() {
+                            self.host.revoke(*x);
+                        }
+                    }
                 });
+            }
+            if let Some(l) = s.live.as_ref().filter(|l| !l.command.is_empty()) {
+                hint(ui, format!("Last command: {}", l.command));
             }
             if !s.message.is_empty() {
                 ui.add_space(2.0);
@@ -354,7 +371,7 @@ impl App {
         card(ui, None, |ui| {
             title(ui, "Settings");
             ui.add_space(4.0);
-            if setting(ui, s.share_sound, true, "Share sound", "Whoever watches also hears what this PC plays. Your microphone is not shared.") {
+            if setting(ui, s.share_sound, true, "Share sound", "Whoever watches also hears what this PC plays. This is not the microphone.") {
                 self.host.set_share_sound(!s.share_sound);
             }
             ui.separator();
@@ -375,8 +392,31 @@ impl App {
                 ui.add(egui::Label::new(RichText::new(&self.note).color(warning(ui.visuals().dark_mode))).wrap());
             }
         });
+        card(ui, None, |ui| {
+            let all = Extra::ALL.iter().all(|x| s.allowed_extras.contains(x));
+            if setting(ui, all, true, "Microphone, camera and commands", "Switches all three on or off. Paired devices can then ask for them, and you are asked each time, like for control.") {
+                Extra::ALL.into_iter().for_each(|x| self.host.allow_extra(x, !all));
+            }
+            for (x, name, text) in [
+                (Extra::Microphone, "Allow microphone requests", "They hear you and everything around this PC."),
+                (Extra::Camera, "Allow camera requests", "They see what your camera sees."),
+                (Extra::Shell, "Allow command requests", "They can run PowerShell commands as you. That can read, change and delete your files."),
+            ] {
+                ui.separator();
+                let on = s.allowed_extras.contains(&x);
+                if setting(ui, on, true, name, text) {
+                    self.host.allow_extra(x, !on);
+                }
+            }
+        });
         card(ui, s.auto_accept.then_some(AMBER), |ui| {
-            let what = if s.allow_control { "watch and control this PC" } else { "watch this PC" };
+            let mut can = vec!["watch"];
+            can.extend(s.allow_control.then_some("control"));
+            for (x, t) in [(Extra::Microphone, "listen to the microphone of"), (Extra::Camera, "see the camera of"), (Extra::Shell, "run commands on")] {
+                can.extend(s.allowed_extras.contains(&x).then_some(t));
+            }
+            let last = can.pop().unwrap_or_default();
+            let what = if can.is_empty() { format!("{last} this PC") } else { format!("{} and {last} this PC", can.join(", ")) };
             let text = format!(
                 "Anyone you paired with can {what} without asking you. Pairing still asks. \
                 It stays on through one restart, then turns itself off. Stopping a session or taking back control also turns it off."

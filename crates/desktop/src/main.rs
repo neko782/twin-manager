@@ -6,6 +6,8 @@ use std::path::PathBuf;
 #[cfg(not(windows))]
 mod decode;
 #[cfg(not(windows))]
+mod mcp;
+#[cfg(not(windows))]
 mod sound;
 #[cfg(not(windows))]
 mod viewer;
@@ -65,6 +67,17 @@ fn main() -> eframe::Result {
         use std::io::Write;
         let _ = writeln!(std::io::stdout(), "{}", twin_core::update::CURRENT);
         return Ok(());
+    }
+    #[cfg(not(windows))]
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if args.first().is_some_and(|a| a == "mcp") {
+            if let Err(e) = mcp::main(&args[1..]) {
+                eprintln!("{e:#}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
     }
     #[cfg(windows)]
     if !host::only_one() {

@@ -1,16 +1,20 @@
 //! This device's keys and the devices it has been paired with, in one private file.
+use crate::{proto::Extra, secure::Intro};
 use anyhow::{Context, Result};
 use data_encoding::HEXLOWER;
 use serde::{Deserialize, Serialize};
 use std::{fs, io::Write, path::{Path, PathBuf}};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Device {
     /// SHA-384 of the peer's ML-DSA-87 public key, hex. This is what is actually trusted.
     pub key: String,
     /// Where to reach the peer (iroh endpoint id). Only stored by viewers.
     pub address: String,
     pub name: String,
+    /// Viewers: it does not know this one yet, but somebody it knows vouches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intro: Option<Intro>,
 }
 
 /// Requests are accepted without asking, until the device was restarted twice.
@@ -33,7 +37,13 @@ struct Data {
     /// ML-DSA-87 private key, PKCS#8 hex.
     identity_key: String,
     devices: Vec<Device>,
+    /// Hosts: keys that were removed. Somebody else's word does not bring them back.
+    #[serde(default)]
+    removed: Vec<String>,
     allow_control: bool,
+    /// Hosts: what else may be asked for.
+    #[serde(default)]
+    extras: Vec<Extra>,
     /// Hosts: open the app when the computer or phone starts.
     #[serde(default = "yes")]
     autostart: bool,
@@ -78,7 +88,9 @@ impl Store {
                 route_key: HEXLOWER.encode(&route),
                 identity_key: HEXLOWER.encode(&crate::secure::generate_identity()?),
                 devices: vec![],
+                removed: vec![],
                 allow_control: true,
+                extras: vec![],
                 autostart: true,
                 sound: true,
                 auto_accept: None,
@@ -120,11 +132,24 @@ impl Store {
     }
     pub fn add(&mut self, d: Device) -> Result<()> {
         self.data.devices.retain(|x| x.key != d.key);
+        self.data.removed.retain(|x| *x != d.key);
         self.data.devices.push(d);
         self.save()
     }
     pub fn remove(&mut self, key: &str) -> Result<()> {
         self.data.devices.retain(|x| x.key != key);
+        if !self.removed(key) {
+            self.data.removed.push(key.into());
+        }
+        self.save()
+    }
+    pub fn removed(&self, key: &str) -> bool {
+        self.data.removed.iter().any(|x| x == key)
+    }
+    /// That device knows this one by now.
+    pub fn introduced(&mut self, key: &str) -> Result<()> {
+        let Some(d) = self.data.devices.iter_mut().find(|d| d.key == key && d.intro.is_some()) else { return Ok(()) };
+        d.intro = None;
         self.save()
     }
     pub fn sound(&self) -> bool {
@@ -177,6 +202,16 @@ impl Store {
     }
     pub fn set_autostart(&mut self, on: bool) -> Result<()> {
         self.data.autostart = on;
+        self.save()
+    }
+    pub fn extras(&self) -> &[Extra] {
+        &self.data.extras
+    }
+    pub fn set_extra(&mut self, x: Extra, on: bool) -> Result<()> {
+        self.data.extras.retain(|e| *e != x);
+        if on {
+            self.data.extras.push(x);
+        }
         self.save()
     }
     pub fn allow_control(&self) -> bool {

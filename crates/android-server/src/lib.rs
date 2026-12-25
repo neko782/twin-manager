@@ -4,13 +4,15 @@ use anyhow::Result;
 use jni::{JNIEnv, objects::{JClass, JIntArray, JObject, JString}, sys::{jboolean, jbyteArray, jint, jlong, jshortArray, jstring}};
 use serde::Serialize;
 use std::{collections::VecDeque, path::Path, sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock}, time::{Duration, Instant}};
-use tokio::{runtime::Runtime, sync::{mpsc, watch}, task::AbortHandle};
-use twin_core::{proto::{Codec, Frame, InputEvent, Msg}, update::{self, Updater}, viewer::{Event, Viewer}};
+use tokio::{runtime::Runtime, sync::{mpsc, oneshot, watch}, task::AbortHandle};
+use twin_core::{proto::{Codec, Extra, Frame, InputEvent, Msg}, update::{self, Updater}, viewer::{Event, Invite, Viewer, names}};
 
 /// Queue places kept free for everything that must not get lost, such as letting go of a button.
 const RESERVE: usize = 256;
 /// The host stops long before this many unanswered pictures.
 const MAX_FRAMES: usize = 32;
+/// What commands printed; the oldest is dropped.
+const MAX_LOG: usize = 40_000;
 /// 200 ms of sound.
 const MAX_SOUND: usize = 10;
 
@@ -19,6 +21,18 @@ struct Pairing {
     busy: bool,
     number: String,
     paired: Option<String>,
+    error: Option<String>,
+}
+
+/// Adding another server.
+#[derive(Default, Clone, Serialize)]
+struct Adding {
+    busy: bool,
+    code: String,
+    /// Who entered the code, and the number to compare.
+    name: String,
+    number: String,
+    added: Option<String>,
     error: Option<String>,
 }
 
@@ -33,6 +47,31 @@ struct Shown {
     asked: bool,
     paused: bool,
     note: String,
+    /// What can be asked for besides control, was asked for, and is allowed.
+    offers: Vec<Extra>,
+    asking: Vec<Extra>,
+    extras: Vec<Extra>,
+    /// Everything commands printed, and where the next one starts.
+    log: String,
+    folder: String,
+    running: bool,
+}
+impl Shown {
+    fn print(&mut self, t: &str) {
+        self.log += t;
+        if self.log.len() > MAX_LOG {
+            let cut = self.log.ceil_char_boundary(self.log.len() - MAX_LOG);
+            let cut = self.log[cut..].find('\n').map_or(cut, |n| cut + n + 1);
+            self.log.drain(..cut);
+        }
+    }
+}
+fn name(x: Extra) -> &'static str {
+    match x {
+        Extra::Microphone => "The microphone",
+        Extra::Camera => "The camera",
+        Extra::Shell => "Running commands",
+    }
 }
 
 struct Session {
@@ -43,11 +82,17 @@ struct Session {
     /// Pictures were thrown away, so only a complete one is of use.
     need_key: bool,
     sound: VecDeque<Vec<i16>>,
+    room: VecDeque<Vec<i16>>,
+    /// The latest picture from the camera.
+    camera: Option<Vec<u8>>,
+    commands: u64,
 }
 
 #[derive(Default)]
 struct State {
     pairing: Pairing,
+    adding: Adding,
+    inviting: Option<(AbortHandle, Option<oneshot::Sender<bool>>)>,
     session: Option<Session>,
     next_id: u64,
     /// How the last session ended.
@@ -105,11 +150,62 @@ impl Core {
             };
             let r = self.viewer.pair(&code, None, show).await;
             self.lock().pairing = match r {
-                Ok(d) => Pairing { paired: Some(d.name), ..Default::default() },
+                Ok(d) => Pairing { paired: Some(names(&d)), ..Default::default() },
                 Err(e) => Pairing { error: Some(e.to_string()), ..Default::default() },
             };
             self.changed();
         });
+    }
+
+    fn invite(&'static self) {
+        let mut s = self.lock();
+        if s.adding.busy {
+            return;
+        }
+        s.adding = Adding { busy: true, ..Default::default() };
+        let (tx, rx) = oneshot::channel();
+        // Still under the lock, so it cannot end before its task is known.
+        let task = self.rt.spawn(async move {
+            let show = |i| {
+                let mut s = self.lock();
+                match i {
+                    Invite::Code(c) => s.adding.code = c,
+                    Invite::Compare { name, number } => s.adding = Adding { busy: true, name, number, ..Default::default() },
+                }
+                drop(s);
+                self.changed();
+            };
+            let r = self.viewer.invite(show, rx).await;
+            self.lock().adding = match r {
+                Ok(n) => Adding { added: Some(n), ..Default::default() },
+                Err(e) => Adding { error: Some(e.to_string()), ..Default::default() },
+            };
+            self.changed();
+        });
+        s.inviting = Some((task.abort_handle(), Some(tx)));
+        drop(s);
+        self.changed();
+    }
+    fn answer_invite(&self, yes: bool) {
+        let mut s = self.lock();
+        if s.adding.number.is_empty() {
+            return;
+        }
+        s.adding.number.clear();
+        if let Some(tx) = s.inviting.as_mut().and_then(|i| i.1.take()) {
+            let _ = tx.send(yes);
+        }
+        drop(s);
+        self.changed();
+    }
+    fn cancel_invite(&self) {
+        let mut s = self.lock();
+        if let Some((task, _)) = s.inviting.take() {
+            task.abort();
+        }
+        s.adding = Adding::default();
+        drop(s);
+        self.changed();
     }
 
     fn connect(&'static self, key: &str, message: String, codecs: Vec<Codec>) {
@@ -123,7 +219,7 @@ impl Core {
         let id = s.next_id;
         s.note.clear();
         let shown = Shown { id, name: device.name.clone(), ..Default::default() };
-        s.session = Some(Session { shown, tx, task: None, frames: VecDeque::new(), need_key: false, sound: VecDeque::new() });
+        s.session = Some(Session { shown, tx, task: None, frames: VecDeque::new(), need_key: false, sound: VecDeque::new(), room: VecDeque::new(), camera: None, commands: 0 });
         // Still under the lock, so the session cannot end before its task is known.
         let task = self.rt.spawn(async move {
             self.viewer.watch(&device, codecs, true, message, None, rx, |e| self.event(id, e)).await;
@@ -153,16 +249,62 @@ impl Core {
                 self.media.notify_all();
                 return;
             }
-            Event::Sound(p) => {
-                if s.sound.len() >= MAX_SOUND {
-                    s.sound.pop_front();
+            Event::Sound(_) | Event::Microphone(_) => {
+                let (q, p) = match e {
+                    Event::Sound(p) => (&mut s.sound, p),
+                    Event::Microphone(p) => (&mut s.room, p),
+                    _ => unreachable!(),
+                };
+                if q.len() >= MAX_SOUND {
+                    q.pop_front();
                 }
-                s.sound.push_back(p);
+                q.push_back(p);
                 self.media.notify_all();
                 return;
             }
-            Event::Accepted { android, .. } => {
+            Event::Camera(j) => {
+                s.camera = Some(j);
+                self.media.notify_all();
+                return;
+            }
+            Event::Offers(o) => {
+                s.shown.asking.retain(|x| o.contains(x));
+                s.shown.offers = o;
+            }
+            Event::Extra(x, on) => {
+                s.shown.asking.retain(|e| *e != x);
+                s.shown.extras.retain(|e| *e != x);
+                if on {
+                    s.shown.extras.push(x);
+                } else if x == Extra::Camera {
+                    s.camera = None;
+                } else if x == Extra::Microphone {
+                    s.room.clear();
+                } else {
+                    s.shown.running = false;
+                }
+                s.shown.note = format!("{} {}", name(x), if on { "was allowed" } else { "ended" });
+            }
+            Event::ExtraDenied(x) => {
+                s.shown.asking.retain(|e| *e != x);
+                s.shown.note = format!("{} was not allowed", name(x));
+            }
+            Event::Output { text, .. } => s.shown.print(&text),
+            Event::Exit { code, dir, .. } => {
+                s.shown.running = false;
+                s.shown.folder = dir;
+                if !s.shown.log.is_empty() && !s.shown.log.ends_with('\n') {
+                    s.shown.print("\n");
+                }
+                match code {
+                    Some(0) => {}
+                    Some(c) => s.shown.print(&format!("(exit code {c})\n")),
+                    None => s.shown.print("(stopped)\n"),
+                }
+            }
+            Event::Accepted { android, offers, .. } => {
                 s.shown.accepted = true;
+                s.shown.offers = offers;
                 s.shown.android = android;
             }
             Event::Control(on) => {
@@ -180,6 +322,8 @@ impl Core {
                     let _ = s.tx.try_send(Msg::Ack);
                 }
                 s.sound.clear();
+                s.room.clear();
+                s.camera = None;
             }
             Event::Ended(r) => {
                 state.note = format!("{}: {r}", state.session.take().unwrap().shown.name);
@@ -187,6 +331,19 @@ impl Core {
         }
         drop(state);
         self.media.notify_all();
+        self.changed();
+    }
+
+    fn command(&self, command: String) {
+        let mut state = self.lock();
+        let Some(s) = state.session.as_mut().filter(|s| !s.shown.running && s.shown.extras.contains(&Extra::Shell)) else { return };
+        s.commands += 1;
+        if s.tx.try_send(Msg::Run { id: s.commands, command: command.clone() }).is_ok() {
+            s.shown.running = true;
+            let line = format!("{}> {command}\n", s.shown.folder);
+            s.shown.print(&line);
+        }
+        drop(state);
         self.changed();
     }
 
@@ -256,10 +413,10 @@ pub extern "system" fn Java_app_twinmanager_server_Core_nInit(mut env: JNIEnv, _
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_twinmanager_server_Core_nState(env: JNIEnv, _: JClass) -> jstring {
     let Some(c) = CORE.get() else { return std::ptr::null_mut() };
-    let devices: Vec<_> = c.viewer.devices().into_iter().map(|d| serde_json::json!({ "key": d.key, "name": d.name })).collect();
+    let devices: Vec<_> = c.viewer.devices().into_iter().map(|d| serde_json::json!({ "key": d.key, "name": d.name, "new": d.intro.is_some() })).collect();
     let s = c.lock();
     let j = serde_json::json!({
-        "devices": devices, "name": c.viewer.name(), "alias": c.viewer.alias(), "note": s.note, "pairing": s.pairing,
+        "devices": devices, "name": c.viewer.name(), "alias": c.viewer.alias(), "note": s.note, "pairing": s.pairing, "adding": s.adding,
         "session": s.session.as_ref().map(|s| &s.shown), "update": c.updates.state(),
     });
     drop(s);
@@ -280,9 +437,13 @@ pub extern "system" fn Java_app_twinmanager_server_Core_nDo(mut env: JNIEnv, _: 
     let (what, arg) = (text(&mut env, &what), text(&mut env, &arg));
     match what.as_str() {
         "pair" => c.pair(arg),
+        "invite" => c.invite(),
+        "invite_answer" => c.answer_invite(arg == "yes"),
+        "invite_cancel" => c.cancel_invite(),
         "remove" => c.note(c.viewer.remove(&arg)),
         "alias" => c.note(c.viewer.set_alias(&arg)),
         "disconnect" => c.disconnect(&arg),
+        "run" => c.command(arg),
         "check" => c.updates.check_now(),
         "update" => c.updates.download(),
         "update_failed" => c.updates.failed(&arg),
@@ -305,13 +466,18 @@ pub extern "system" fn Java_app_twinmanager_server_Core_nSend(mut env: JNIEnv, _
     let Ok(m) = serde_json::from_str::<Msg>(&text(&mut env, &msg)) else { return 0 };
     let mut state = c.lock();
     let Some(s) = state.session(session as u64) else { return 0 };
-    let asking = matches!(m, Msg::RequestControl { .. });
+    let control = matches!(m, Msg::RequestControl { .. });
+    let extra = match m {
+        Msg::Request { what, .. } => Some(what),
+        _ => None,
+    };
     if matches!(m, Msg::Input { e: InputEvent::Move { .. } }) && s.tx.capacity() < RESERVE {
         return 0;
     }
     let ok = s.tx.try_send(m).is_ok();
-    if asking && ok {
-        s.shown.asked = true;
+    if ok && (control || extra.is_some()) {
+        s.shown.asked |= control;
+        s.shown.asking.extend(extra);
         s.shown.note.clear();
         drop(state);
         c.changed();
@@ -332,9 +498,16 @@ pub extern "system" fn Java_app_twinmanager_server_Core_nVideo(env: JNIEnv, _: J
 
 /// The next piece of sound, like [`Java_app_twinmanager_server_Core_nVideo`].
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_twinmanager_server_Core_nSound(env: JNIEnv, _: JClass, session: jlong, ms: jint) -> jshortArray {
-    let Some(Ok(p)) = CORE.get().map(|c| c.take(session as u64, ms, |s| s.sound.pop_front())) else { return std::ptr::null_mut() };
+pub extern "system" fn Java_app_twinmanager_server_Core_nSound(env: JNIEnv, _: JClass, session: jlong, room: jboolean, ms: jint) -> jshortArray {
+    let Some(Ok(p)) = CORE.get().map(|c| c.take(session as u64, ms, |s| if room != 0 { s.room.pop_front() } else { s.sound.pop_front() })) else { return std::ptr::null_mut() };
     let p = p.unwrap_or_default();
     let r = env.new_short_array(p.len() as i32).and_then(|a| env.set_short_array_region(&a, 0, &p).map(|_| a));
     r.map_or(std::ptr::null_mut(), |a| a.into_raw())
+}
+
+/// The latest picture from the camera as JPEG, like [`Java_app_twinmanager_server_Core_nVideo`].
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_twinmanager_server_Core_nCamera(env: JNIEnv, _: JClass, session: jlong, ms: jint) -> jbyteArray {
+    let Some(Ok(p)) = CORE.get().map(|c| c.take(session as u64, ms, |s| s.camera.take())) else { return std::ptr::null_mut() };
+    env.byte_array_from_slice(&p.unwrap_or_default()).map_or(std::ptr::null_mut(), |a| a.into_raw())
 }

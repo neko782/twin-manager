@@ -55,8 +55,9 @@ class MainActivity : ComponentActivity() {
 
     /** Android's permission for the sound of other apps. */
     private var canHear by mutableStateOf(true)
-    /** Android does not show its question any more, only its settings help. */
-    private var soundBlocked by mutableStateOf(false)
+    private var canSee by mutableStateOf(true)
+    /** Android does not show its question about these any more, only its settings help. */
+    private var blocked by mutableStateOf(emptySet<String>())
     private var explainSound by mutableStateOf(false)
     /** Sharing starts once the questions are answered. */
     private var turningOn = false
@@ -64,7 +65,7 @@ class MainActivity : ComponentActivity() {
 
     private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
         look()
-        soundBlocked = r[Manifest.permission.RECORD_AUDIO] == false && !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
+        blocked = blocked - r.keys + r.filter { !it.value && !shouldShowRequestPermissionRationale(it.key) }.keys
         finishTurningOn()
     }
     /** Asks for what is missing in one go. Whatever the answers are, sharing works. */
@@ -87,8 +88,24 @@ class MainActivity : ComponentActivity() {
     private fun look() {
         canNotify = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
         canHear = Sound.allowed(this)
-        if (canHear) soundBlocked = false
+        canSee = Camera.allowed(this)
+        if (canHear) blocked -= Manifest.permission.RECORD_AUDIO
+        if (canSee) blocked -= Manifest.permission.CAMERA
+        Core.sensors(this)
     }
+    private fun allow(extras: List<String>, on: Boolean) {
+        for (x in extras) Core.run(if (on) "allow_extra" else "forbid_extra", x)
+        if (on) permit(extras)
+    }
+    /** Android's own permissions for them. */
+    private fun permit(extras: List<String>) {
+        val missing = listOfNotNull(
+            Manifest.permission.RECORD_AUDIO.takeIf { !canHear && Extra.MICROPHONE in extras },
+            Manifest.permission.CAMERA.takeIf { !canSee && Extra.CAMERA in extras },
+        )
+        if (missing.isNotEmpty()) permissions.launch(missing.toTypedArray())
+    }
+    private fun appSettings() = startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri()))
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -176,6 +193,30 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Each has its own switch, and one is for all three. */
+    @Composable
+    private fun Extras(s: Status) {
+        val all = s.allowed.containsAll(Extra.ALL)
+        Toggle(
+            "Microphone, camera and commands",
+            "Switches all three on or off. Paired devices can then ask for them, and you are asked each time, like for control.", all,
+        ) { allow(Extra.ALL, it) }
+        Column(Modifier.padding(start = 20.dp), verticalArrangement = Arrangement.spacedBy(20.dp)) {
+            One(s, Extra.MICROPHONE, "Allow microphone requests", "They hear you and everything around this phone.", canHear, Manifest.permission.RECORD_AUDIO)
+            One(s, Extra.CAMERA, "Allow camera requests", "They see what the front or back camera sees.", canSee, Manifest.permission.CAMERA)
+            One(s, Extra.SHELL, "Allow command requests", "They can run commands with the rights of this app, not of the whole phone. That includes changing this app's settings.", true, "")
+        }
+    }
+    @Composable
+    private fun One(s: Status, x: String, title: String, detail: String, permitted: Boolean, permission: String) = Column {
+        val on = x in s.allowed
+        Toggle(title, detail, on) { allow(listOf(x), it) }
+        if (on && !permitted) {
+            Text("Android's permission for it is missing.", color = MaterialTheme.colorScheme.error)
+            TextButton({ if (permission in blocked) appSettings() else permit(listOf(x)) }) { Text(if (permission in blocked) "Open settings" else "Allow") }
+        }
+    }
+
     @OptIn(ExperimentalLayoutApi::class)
     @Composable
     private fun Screen() {
@@ -193,7 +234,7 @@ class MainActivity : ComponentActivity() {
                 when {
                     !s.enabled -> "Nobody can connect or ask to connect."
                     !s.online -> "Connecting to the internet…"
-                    s.autoAccept -> "Paired devices can see this screen."
+                    s.autoAccept -> "Paired devices can ${s.covered()} without asking."
                     else -> "Paired devices can ask to see this screen. You are asked every time."
                 }, s.enabled, ::setSharing,
             )
@@ -233,10 +274,16 @@ class MainActivity : ComponentActivity() {
                             else -> "${l.peer} is watching your screen"
                         }, fontWeight = FontWeight.Bold)
                         if (l.sound && canHear && !l.paused) Text("Sound is shared too.")
+                        if (l.uses.isNotEmpty()) Text("Also using: ${l.uses}")
+                        if (l.command.isNotEmpty()) Text("Last command: ${l.command}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodySmall)
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button({ Core.run("stop") }) { Text("Stop sharing") }
                             OutlinedButton({ Core.run("paused", !l.paused) }) { Text(if (l.paused) "Resume" else "Pause") }
-                            if (l.control) OutlinedButton({ Core.run("revoke") }) { Text("Take back control") }
+                            if (l.control) OutlinedButton({ Core.run("revoke", "control") }) { Text("Take back control") }
+                            for (x in l.extras) OutlinedButton({ Core.run("revoke", x) }) {
+                                Text(when (x) { Extra.MICROPHONE -> "Stop microphone"; Extra.CAMERA -> "Stop camera"; else -> "Stop commands" })
+                            }
+                            if (Extra.CAMERA in l.extras) OutlinedButton({ Camera.back = !Camera.back }) { Text(if (Camera.back) "Use front camera" else "Use back camera") }
                         }
                     }
                 }
@@ -248,20 +295,21 @@ class MainActivity : ComponentActivity() {
                 Text("Control also needs “Twin Manager control” under Accessibility in Android's settings. Without it, others can only watch.")
                 TextButton({ startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }) { Text("Open settings") }
             }
-            Toggle("Share sound", "Let the other person hear what apps play. Never the microphone or calls, and some apps do not allow it.", s.shareSound) {
+            Toggle("Share sound", "Let the other person hear what apps play. Not the microphone or calls, and some apps do not allow it.", s.shareSound) {
                 Core.run("share_sound", it)
                 if (it && !canHear) explainSound = true
             }
             if (s.shareSound && !canHear) Column {
                 Text("Android's permission is missing, so only the picture is shared.")
                 TextButton({
-                    if (soundBlocked) startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri())) else explainSound = true
-                }) { Text(if (soundBlocked) "Open settings" else "Allow") }
+                    if (Manifest.permission.RECORD_AUDIO in blocked) appSettings() else explainSound = true
+                }) { Text(if (Manifest.permission.RECORD_AUDIO in blocked) "Open settings" else "Allow") }
             }
+            Extras(s)
             Toggle(
                 "Accept requests automatically",
-                "Paired devices can watch and control without asking. Pairing still asks. It stays on through one restart of the phone, then turns itself off. " +
-                    "Stopping a session or taking back control also turns it off.",
+                "Paired devices can ${s.covered()} without asking. Pairing still asks. It stays on through one restart of the phone, then turns itself off. " +
+                    "Stopping a session or taking anything back also turns it off.",
                 s.autoAccept,
             ) { Core.run("auto_accept", it) }
             Toggle("Start with the phone", "Turn sharing on after a restart, once the phone is unlocked.", s.autostart) { Core.run("autostart", it) }
@@ -313,7 +361,7 @@ class MainActivity : ComponentActivity() {
         if (explainSound) AlertDialog(
             onDismissRequest = { soundExplained(false) },
             title = { Text("Share sound too?") },
-            text = { Text("Android calls the permission for this “record audio”. Twin Manager only takes the sound that apps play and never uses the microphone.") },
+            text = { Text("Android calls the permission for this “record audio”. This is only for the sound that apps play. The microphone has its own switch and is off unless you turn that on.") },
             confirmButton = { TextButton({ soundExplained(true) }) { Text("Continue") } },
             dismissButton = { TextButton({ Core.run("share_sound", false); soundExplained(false) }) { Text("Without sound") } },
         )

@@ -34,6 +34,7 @@ class PromptActivity : ComponentActivity() {
         }
     /** What Android's dialog is being shown for, see [ShareService.wanted]. */
     private var askedFor = 0L
+    private var holding = false
     /** Explains why Android is about to ask although nobody is connected. */
     private var ahead by mutableStateOf(false)
     private var controlReady by mutableStateOf(false)
@@ -91,11 +92,17 @@ class PromptActivity : ComponentActivity() {
 
     private fun follow(s: Status) {
         val want = ShareService.current?.wanted(s)
+        val lacking = ShareService.current?.lacking(s) == true
+        if (lacking && !holding) {
+            holding = true
+            ShareService.hold(this)
+            main.postDelayed({ holding = false; if (visible) follow(Core.now()) }, 600)
+        }
         ahead = want == 0L && !projecting
         if (want != null && want != 0L && !projecting) {
             accepted = false
             ask(want)
-        } else if (want == null && s.prompt == null && !accepted && !projecting) {
+        } else if (want == null && !lacking && s.prompt == null && !accepted && !projecting) {
             finish()
         }
     }

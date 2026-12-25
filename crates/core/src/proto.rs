@@ -1,5 +1,5 @@
 //! Wire format inside the encrypted session: `u32 length | u8 kind | body`.
-use crate::tunnel::Relay;
+use crate::{secure::Intro, store::Device, tunnel::Relay};
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -7,6 +7,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 pub const VERSION: u32 = 2;
 /// Largest message a host accepts; viewers only ever send small JSON.
 pub const HOST_LIMIT: usize = 16 * 1024;
+/// For [`Msg::Introduced`], which grows with the number of devices.
+pub const INTRODUCED_LIMIT: usize = 1024 * 1024;
 pub const VIEWER_LIMIT: usize = 16 * 1024 * 1024;
 
 /// Ordered by how small they make the same picture.
@@ -22,6 +24,26 @@ pub enum Codec {
 impl Codec {
     pub fn from_u8(n: u8) -> Option<Self> {
         [Codec::H264, Codec::Hevc, Codec::Av1].into_iter().find(|c| *c as u8 == n)
+    }
+}
+
+/// What can be asked for during a session besides control. All of it follows the same rules as control.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Extra {
+    Microphone,
+    Camera,
+    Shell,
+}
+impl Extra {
+    pub const ALL: [Extra; 3] = [Extra::Microphone, Extra::Camera, Extra::Shell];
+    /// As in "is using ...".
+    pub fn name(self) -> &'static str {
+        match self {
+            Extra::Microphone => "microphone",
+            Extra::Camera => "camera",
+            Extra::Shell => "commands",
+        }
     }
 }
 
@@ -44,6 +66,12 @@ pub enum Msg {
         /// The viewer can play sound. It is never sent otherwise: older viewers would not understand it.
         #[serde(default)]
         audio: bool,
+        /// Only until this viewer is known there; older hosts ignore it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        intro: Option<Intro>,
+        /// The viewer knows [`Extra`]. The messages about it are not sent otherwise.
+        #[serde(default)]
+        extras: bool,
     },
     /// The viewer could not decode this after all.
     CodecFailed { codec: Codec },
@@ -55,6 +83,19 @@ pub enum Msg {
         message: String,
     },
     ReleaseControl,
+    /// Only for what the host offers; older hosts offer nothing.
+    Request {
+        what: Extra,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        message: String,
+    },
+    Release { what: Extra },
+    /// The last camera picture was consumed; the next one may come.
+    CameraAck,
+    /// One command at a time. The answer is any number of `Output`, then `Exit`.
+    Run { id: u64, command: String },
+    /// Ends the running command.
+    StopRun,
     Input { e: InputEvent },
     // both ways, only through a tunnel: keeps it open and notices when it is dead
     Ping,
@@ -63,7 +104,22 @@ pub enum Msg {
     Switch,
     PairProof { proof: String },
     Paired { name: String },
-    Accepted { name: String, android: bool },
+    /// Instead of `Paired`, if the code came from another viewer: its devices, and its word for this one.
+    Introduced { devices: Vec<Device>, intro: Intro },
+    Accepted {
+        name: String,
+        android: bool,
+        #[serde(default)]
+        offers: Vec<Extra>,
+    },
+    /// What can be asked for now.
+    Offers { what: Vec<Extra> },
+    /// It was allowed, or ended.
+    Extra { what: Extra, on: bool },
+    ExtraDenied { what: Extra },
+    Output { id: u64, text: String },
+    /// `code` is missing if the command was ended or could not start. `dir` is where the next one starts.
+    Exit { id: u64, code: Option<i32>, dir: String },
     Control { on: bool },
     ControlDenied,
     Paused { on: bool },
@@ -100,6 +156,10 @@ pub enum Packet {
     Video(Frame),
     /// See [`crate::sound`].
     Audio(Vec<u8>),
+    /// The microphone, encoded like `Audio`.
+    Microphone(Vec<u8>),
+    /// A JPEG picture.
+    Camera(Vec<u8>),
 }
 
 pub async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, m: &Msg) -> Result<()> {
@@ -123,9 +183,13 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, f: &Frame) -> Result<
     Ok(())
 }
 
-pub async fn write_audio<W: AsyncWrite + Unpin>(w: &mut W, d: &[u8]) -> Result<()> {
+pub const AUDIO: u8 = 2;
+pub const MICROPHONE: u8 = 3;
+pub const CAMERA: u8 = 4;
+
+pub async fn write_data<W: AsyncWrite + Unpin>(w: &mut W, kind: u8, d: &[u8]) -> Result<()> {
     w.write_u32(d.len() as u32 + 1).await?;
-    w.write_u8(2).await?;
+    w.write_u8(kind).await?;
     w.write_all(d).await?;
     w.flush().await?;
     Ok(())
@@ -147,7 +211,9 @@ pub async fn read<R: AsyncRead + Unpin>(r: &mut R, limit: usize) -> Result<Packe
             height: u16::from_be_bytes([buf[5], buf[6]]),
             data: buf.split_off(7),
         })),
-        2 => Ok(Packet::Audio(buf.split_off(1))),
+        AUDIO => Ok(Packet::Audio(buf.split_off(1))),
+        MICROPHONE => Ok(Packet::Microphone(buf.split_off(1))),
+        CAMERA => Ok(Packet::Camera(buf.split_off(1))),
         _ => bail!("invalid message"),
     }
 }

@@ -2418,6 +2418,8 @@ dependencies = [
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]
@@ -5606,6 +5608,7 @@ dependencies = [
  "tokio-util",
  "tokio-websockets",
  "webpki-roots",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -5615,7 +5618,9 @@ dependencies = [
  "anyhow",
  "cc",
  "cpal",
+ "data-encoding",
  "eframe",
+ "image",
  "openh264",
  "openh264-sys2",
  "serde_json",

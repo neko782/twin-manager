@@ -1,12 +1,12 @@
 //! The device being shared. Every permission check happens here, against local state, so the
 //! switches take effect immediately whatever the network or the viewer is doing.
-use crate::{clean_message, clean_name, proto::*, rate::Rate, sound, secure::{self, PairCode}, store::{Device, Store}, tunnel::{self, Relay}};
+use crate::{clean_message, clean_name, proto::*, rate::Rate, shell, sound, secure::{self, Intro, PairCode}, store::{Device, Store}, tunnel::{self, Relay}};
 use anyhow::{Result, bail, ensure};
 use iroh::{Endpoint, EndpointAddr, endpoint::{Connection, ConnectionError}};
 use serde::Serialize;
 use std::{
     collections::{HashMap, VecDeque},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard},
     time::{Duration, Instant},
 };
@@ -18,6 +18,8 @@ const PROMPT_TTL: Duration = Duration::from_secs(45);
 /// After a "no" the same device cannot ask again for this long, so prompts cannot be used to nag.
 const COOLDOWN: Duration = Duration::from_secs(30);
 /// After somebody used the device's own mouse or screen, remote input is ignored for this long.
+/// Between two camera pictures.
+const CAMERA_GAP: Duration = Duration::from_millis(80);
 const LOCAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -26,6 +28,19 @@ pub enum Ask {
     Pair,
     View,
     Control,
+    Microphone,
+    Camera,
+    Shell,
+}
+
+impl From<Extra> for Ask {
+    fn from(x: Extra) -> Self {
+        match x {
+            Extra::Microphone => Ask::Microphone,
+            Extra::Camera => Ask::Camera,
+            Extra::Shell => Ask::Shell,
+        }
+    }
 }
 
 impl Ask {
@@ -36,16 +51,24 @@ impl Ask {
             Ask::Pair => "Pair this device?",
             Ask::View => "Share your screen?",
             Ask::Control => "Allow control?",
+            Ask::Microphone => "Share your microphone?",
+            Ask::Camera => "Share your camera?",
+            Ask::Shell => "Allow commands?",
         }
     }
     /// `message` is what the other person typed. The title and buttons always say what is really asked.
     pub fn text(self, peer: &str, number: &str, message: &str, sound: bool) -> String {
         match self {
-            Ask::View | Ask::Control if !message.is_empty() => format!("\"{peer}\" says: {message}"),
+            Ask::View | Ask::Control | Ask::Microphone | Ask::Camera | Ask::Shell if !message.is_empty() => format!("\"{peer}\" says: {message}"),
+            // Without a number: another device vouches, and `message` is its name.
+            Ask::Pair if number.is_empty() => format!("\"{peer}\" was added by \"{message}\", which is paired with this device. Only pair if you know about this."),
             Ask::Pair => format!("\"{peer}\" used your pairing code. Only pair if its screen shows this same number:\n\n{number}"),
             Ask::View if sound => format!("\"{peer}\" wants to see everything on your screen and hear what this device plays. You can pause or stop at any time."),
             Ask::View => format!("\"{peer}\" wants to see everything on your screen. You can pause or stop at any time."),
             Ask::Control => format!("\"{peer}\" wants to use this device: tap, click and type. You can take control back at any time."),
+            Ask::Microphone => format!("\"{peer}\" wants to hear your microphone: you and everything around this device. You can stop at any time."),
+            Ask::Camera => format!("\"{peer}\" wants to see your camera: you and everything around this device. You can stop at any time."),
+            Ask::Shell => format!("\"{peer}\" wants to run commands on this device. Commands can read, change and delete your files. You can stop at any time."),
         }
     }
     pub fn yes(self) -> &'static str {
@@ -53,6 +76,9 @@ impl Ask {
             Ask::Pair => "Pair",
             Ask::View => "Share screen",
             Ask::Control => "Allow control",
+            Ask::Microphone => "Share microphone",
+            Ask::Camera => "Share camera",
+            Ask::Shell => "Allow commands",
         }
     }
 }
@@ -76,6 +102,12 @@ pub struct Live {
     pub paused: bool,
     /// Sound is being shared too.
     pub sound: bool,
+    /// In use now.
+    pub extras: Vec<Extra>,
+    /// The same as text: "microphone and camera". Empty: nothing.
+    pub uses: String,
+    /// The last command that was run, shortened.
+    pub command: String,
 }
 
 /// What the capture code should do right now.
@@ -102,6 +134,8 @@ pub struct Status {
     /// Whether the app opens with the system. Acting on it is up to the app.
     pub autostart: bool,
     pub share_sound: bool,
+    /// What may be asked for besides control. Not everything has to exist on this device.
+    pub allowed_extras: Vec<Extra>,
     /// Requests to watch and control are accepted without asking.
     pub auto_accept: bool,
     /// Restarts of the device that `auto_accept` still survives.
@@ -133,8 +167,17 @@ struct Session {
     peer: String,
     control: bool,
     paused: bool,
-    /// Where sound goes, if the viewer can play it.
-    audio: Option<mpsc::Sender<Vec<u8>>>,
+    /// The viewer can play sound.
+    audio: bool,
+    sounds: mpsc::Sender<(u8, Vec<u8>)>,
+    extras: Vec<Extra>,
+    /// Not more than one picture is under way.
+    camera: mpsc::Sender<Vec<u8>>,
+    camera_busy: bool,
+    camera_last: Option<Instant>,
+    command: String,
+    running: Option<AbortOnDropHandle<()>>,
+    folder: PathBuf,
     rate: Rate,
     /// Usable on both ends, smallest pictures first.
     codecs: Vec<Codec>,
@@ -162,16 +205,19 @@ struct State {
     /// Until then the person at the device has it to themselves.
     local_until: Option<Instant>,
     can_control: bool,
+    /// What this device has.
+    can: Vec<Extra>,
 }
 
 pub struct Host {
+    dir: PathBuf,
     name: String,
     android: bool,
     online: bool,
     rt: tokio::runtime::Handle,
     state: Mutex<State>,
     /// The session it belongs to. Separate, so that encoding holds nothing up.
-    sound: Mutex<Option<(u64, sound::Encoder)>>,
+    sound: Mutex<HashMap<u8, (u64, sound::Encoder)>>,
     cv: Condvar,
     version: watch::Sender<u64>,
     run: watch::Sender<u64>,
@@ -186,6 +232,7 @@ impl Host {
         let mut store = Store::open(dir)?;
         let message = store.count_restart(boot).err().map(|e| format!("Could not save: {e}")).unwrap_or_default();
         Ok(Arc::new(Self {
+            dir: dir.into(),
             name: clean_name(name),
             android,
             online,
@@ -206,8 +253,9 @@ impl Host {
                 boot: boot.into(),
                 local_until: None,
                 can_control: true,
+                can: vec![],
             }),
-            sound: Mutex::new(None),
+            sound: Mutex::default(),
             cv: Condvar::new(),
             version: watch::channel(0).0,
             run: watch::channel(0).0,
@@ -235,6 +283,7 @@ impl Host {
             allow_control: s.store.allow_control(),
             autostart: s.store.autostart(),
             share_sound: s.store.sound(),
+            allowed_extras: s.store.extras().to_vec(),
             auto_accept: s.store.auto_accept().is_some(),
             auto_accept_restarts: s.store.auto_accept().unwrap_or(0),
             pairing_code: s.pairing.as_ref().filter(|p| left(p.1) > 0).map(|p| p.0.encode()),
@@ -244,11 +293,18 @@ impl Host {
                 ask: p.ask,
                 peer: p.peer.clone(),
                 title: p.ask.title(p.sound).into(),
-                text: p.ask.text(&p.peer, &p.number, &p.message, p.sound),
+                text: if self.android && p.ask == Ask::Shell && p.message.is_empty() {
+                    format!("\"{}\" wants to run commands on this device. They can do what this app can, including changing its own settings. You can stop at any time.", p.peer)
+                } else {
+                    p.ask.text(&p.peer, &p.number, &p.message, p.sound)
+                },
                 yes: p.ask.yes().into(),
                 seconds_left: left(p.until),
             }),
-            live: s.session.as_ref().map(|x| Live { id: x.id, peer: x.peer.clone(), control: x.control, paused: x.paused, sound: x.audio.is_some() && s.store.sound() }),
+            live: s.session.as_ref().map(|x| Live {
+                id: x.id, peer: x.peer.clone(), control: x.control, paused: x.paused, sound: x.audio && s.store.sound(),
+                extras: x.extras.clone(), uses: uses(&x.extras), command: x.command.clone(),
+            }),
             devices: s.store.devices().to_vec(),
             message: s.message.clone(),
         }
@@ -317,6 +373,7 @@ impl Host {
             x.paused = on;
             x.need_key = true;
             x.want_key = true;
+            x.running = None;
         }
         Self::release_input(&mut s);
         drop(s);
@@ -353,6 +410,61 @@ impl Host {
         }
         drop(s);
         if on { self.changed() } else { self.revoke_control() }
+    }
+
+    /// What this device can offer. Nothing, until the platform's code says so.
+    pub fn set_extras(&self, can: &[Extra]) {
+        self.lock().can = can.to_vec();
+        self.changed();
+    }
+    /// Whether paired devices may ask for it at all.
+    pub fn allow_extra(&self, x: Extra, on: bool) {
+        let mut s = self.lock();
+        if let Err(e) = s.store.set_extra(x, on) {
+            s.message = format!("Could not save: {e}");
+        }
+        drop(s);
+        if on { self.changed() } else { self.revoke(x) }
+    }
+    /// The person at the device ends it. From then on, they are asked again.
+    pub fn revoke(&self, x: Extra) {
+        let mut s = self.lock();
+        if s.session.as_ref().is_some_and(|l| l.extras.contains(&x)) {
+            Self::ask_again(&mut s);
+        }
+        drop(s);
+        self.end_extra(x);
+    }
+    /// Takes back everything except watching.
+    pub fn revoke_all(&self) {
+        self.revoke_control();
+        Extra::ALL.into_iter().for_each(|x| self.revoke(x));
+    }
+    /// It could not be used after all.
+    pub fn extra_failed(&self, session: u64, x: Extra, why: &str) {
+        if self.lock().session.as_ref().is_none_or(|l| l.id != session || !l.extras.contains(&x)) {
+            return;
+        }
+        self.lock().message = why.into();
+        self.end_extra(x);
+    }
+    fn end_extra(&self, x: Extra) {
+        let mut s = self.lock();
+        if let Some(l) = &mut s.session {
+            l.extras.retain(|e| *e != x);
+            if x == Extra::Shell {
+                l.running = None;
+                l.command.clear();
+            }
+        }
+        if s.prompt.as_ref().is_some_and(|p| p.ask == x.into()) {
+            s.prompt = None;
+        }
+        drop(s);
+        self.changed();
+    }
+    fn offers(s: &State) -> Vec<Extra> {
+        Extra::ALL.into_iter().filter(|x| s.can.contains(x) && s.store.extras().contains(x)).collect()
     }
 
     fn ask_again(s: &mut State) {
@@ -445,7 +557,7 @@ impl Host {
         if s.session.take().is_some() {
             s.message = why.into();
             Self::release_input(s);
-            if s.prompt.as_ref().is_some_and(|p| p.ask == Ask::Control) {
+            if s.prompt.as_ref().is_some_and(|p| !matches!(p.ask, Ask::Pair | Ask::View)) {
                 s.prompt = None;
             }
         }
@@ -497,34 +609,64 @@ impl Host {
     /// Whether sound should be captured now. Cheap enough to ask often.
     pub fn wants_sound(&self, session: u64) -> bool {
         let s = self.lock();
-        s.store.sound() && s.session.as_ref().is_some_and(|x| x.id == session && !x.paused && x.audio.is_some())
+        s.store.sound() && s.session.as_ref().is_some_and(|x| x.id == session && !x.paused && x.audio)
+    }
+    /// Whether the microphone or camera is to be on now.
+    pub fn wants(&self, session: u64, x: Extra) -> bool {
+        self.lock().session.as_ref().is_some_and(|l| l.id == session && !l.paused && l.extras.contains(&x))
+    }
+    /// The camera is on and the last picture has arrived.
+    pub fn camera_ready(&self, session: u64) -> bool {
+        self.lock().session.as_ref().is_some_and(|l| {
+            l.id == session && !l.paused && l.extras.contains(&Extra::Camera) && !l.camera_busy && l.camera_last.is_none_or(|t| t.elapsed() > CAMERA_GAP)
+        })
+    }
+    /// Hands over a JPEG picture. False: the camera is not wanted (any more).
+    pub fn push_camera(&self, session: u64, jpeg: Vec<u8>) -> bool {
+        if !self.wants(session, Extra::Camera) {
+            return false;
+        }
+        if self.camera_ready(session) && jpeg.len() < VIEWER_LIMIT && let Some(l) = &mut self.lock().session {
+            l.camera_busy = l.camera.try_send(jpeg).is_ok();
+            l.camera_last = Some(Instant::now());
+        }
+        true
+    }
+    /// Like [`Self::push_sound`], for the microphone.
+    pub fn push_microphone(&self, session: u64, pcm: &[i16]) -> bool {
+        self.push(session, pcm, MICROPHONE)
     }
 
     /// Hands over captured sound: 48 kHz, 16 bit, stereo, interleaved, any amount. Never blocks on the
     /// network. False: do not capture (any more).
     pub fn push_sound(&self, session: u64, pcm: &[i16]) -> bool {
+        self.push(session, pcm, AUDIO)
+    }
+    fn push(&self, session: u64, pcm: &[i16], kind: u8) -> bool {
+        let wanted = || if kind == AUDIO { self.wants_sound(session) } else { self.wants(session, Extra::Microphone) };
         // A small share of the link; the picture needs the rest.
         let bps = match &self.lock().session {
             Some(x) if x.id == session => (x.rate.target().bps / 8).clamp(16_000, 96_000),
             _ => return false,
         };
-        if !self.wants_sound(session) {
+        if !wanted() {
             return false;
         }
-        let mut slot = self.sound.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.as_ref().is_none_or(|(id, _)| *id != session) {
-            *slot = sound::Encoder::new().ok().map(|e| (session, e));
+        let mut all = self.sound.lock().unwrap_or_else(|e| e.into_inner());
+        if all.get(&kind).is_none_or(|(id, _)| *id != session) {
+            let Ok(e) = sound::Encoder::new() else { return false };
+            all.insert(kind, (session, e));
         }
-        let Some(pieces) = slot.as_mut().and_then(|(_, e)| e.encode(pcm, bps).ok()) else { return false };
-        drop(slot);
+        let Some(pieces) = all.get_mut(&kind).and_then(|(_, e)| e.encode(pcm, bps).ok()) else { return false };
+        drop(all);
         // Paused in the meantime?
-        if !self.wants_sound(session) {
+        if !wanted() {
             return false;
         }
-        if let Some(tx) = self.lock().session.as_ref().and_then(|x| x.audio.as_ref()) {
+        if let Some(x) = &self.lock().session {
             for p in pieces {
                 // Full: the link is behind, and old sound is worth nothing.
-                let _ = tx.try_send(p);
+                let _ = x.sounds.try_send((kind, p));
             }
         }
         true
@@ -674,13 +816,16 @@ impl Host {
                     if *self.run.borrow() != run {
                         bail!("Sharing was turned off");
                     }
-                    s.store.add(Device { key, address: String::new(), name: name.clone() })?;
+                    s.store.add(Device { key, address: String::new(), name: name.clone(), intro: None })?;
                     s.message = format!("Paired with {name}");
                 }
                 self.changed();
                 write_msg(tls, &Msg::Paired { name: self.name.clone() }).await
             }
-            Msg::Connect { codecs, relay, message, audio } => {
+            Msg::Connect { codecs, relay, message, audio, intro, extras } => {
+                if let Some(i) = intro && self.lock().store.find(&key).is_none() {
+                    self.introduce(&i, &key, &name, conn, run).await?;
+                }
                 // The name saved at pairing always stays visible, so that a paired device cannot pose
                 // as another one. `clean_name` allows no brackets, so this form cannot be faked.
                 let name = match self.lock().store.find(&key) {
@@ -703,10 +848,32 @@ impl Host {
                     // Kept open, or the viewer might lose the message.
                     old = Some(std::mem::replace(tls, new));
                 }
-                self.session(conn, tls, key, name, codecs, audio, run, old.is_some()).await
+                self.session(conn, tls, key, name, codecs, audio, extras, run, old.is_some()).await
             }
             _ => bail!("Unexpected request"),
         }
+    }
+
+    /// A viewer that is not paired comes with the word of one that is. This always asks, like pairing.
+    async fn introduce(self: &Arc<Self>, i: &Intro, key: &str, name: &str, conn: &Connection, run: u64) -> Result<()> {
+        let signer = i.signer(key);
+        let known = |s: &State| signer.as_ref().and_then(|k| s.store.find(k)).filter(|_| !s.store.removed(key)).map(|d| d.name.clone());
+        let Some(by) = known(&self.lock()) else { bail!("This device is not paired") };
+        ensure!(!i.expired(), "Too much time has passed since this device was added. Add it again, or use a pairing code.");
+        ensure!(self.lock().session.is_none(), "Another device is already connected");
+        if !self.ask(Ask::Pair, key, name, "", &by, false, conn.closed()).await? {
+            bail!("Pairing was declined");
+        }
+        let mut s = self.lock();
+        // The one who vouched may have been removed meanwhile.
+        if *self.run.borrow() != run || known(&s).is_none() {
+            bail!("This device is not paired");
+        }
+        s.store.add(Device { key: key.into(), address: String::new(), name: name.into(), intro: None })?;
+        s.message = format!("Paired with {name}");
+        drop(s);
+        self.changed();
+        Ok(())
     }
 
     /// Reaches the same viewer through Cloudflare. It has to prove its identity again there.
@@ -729,7 +896,7 @@ impl Host {
             if !s.enabled {
                 bail!("Sharing is off");
             }
-            if s.store.auto_accept().is_some() && (ask == Ask::View || ask == Ask::Control && s.can_control) {
+            if s.store.auto_accept().is_some() && (ask == Ask::View || !matches!(ask, Ask::Pair | Ask::Control) || ask == Ask::Control && s.can_control) {
                 return Ok(true);
             }
             s.refused.retain(|_, t| t.elapsed() < COOLDOWN);
@@ -764,10 +931,11 @@ impl Host {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn session(self: &Arc<Self>, conn: &Connection, tls: &mut secure::Stream, key: String, peer: String, theirs: Vec<Codec>, audio: bool, run: u64, tunneled: bool) -> Result<()> {
+    async fn session(self: &Arc<Self>, conn: &Connection, tls: &mut secure::Stream, key: String, peer: String, theirs: Vec<Codec>, audio: bool, extras: bool, run: u64, tunneled: bool) -> Result<()> {
         let (tx, mut frames) = mpsc::unbounded_channel();
         // Up to half a second.
-        let (sound_tx, mut sound) = mpsc::channel(25);
+        let (sounds, mut sound) = mpsc::channel(25);
+        let (camera, mut pictures) = mpsc::channel(1);
         let mut version = self.subscribe();
         let id = {
             let mut s = self.lock();
@@ -788,11 +956,11 @@ impl Host {
             codecs.dedup();
             let mut rate = Rate::new(Instant::now());
             rate.set_codec(codecs[0]);
-            s.session = Some(Session { id, key: key.clone(), peer: peer.clone(), control: false, paused: false, audio: audio.then_some(sound_tx), rate, codecs, need_key: true, want_key: true, frames: tx });
+            s.session = Some(Session { id, key: key.clone(), peer: peer.clone(), control: false, paused: false, audio, sounds, extras: vec![], camera, camera_busy: false, camera_last: None, command: String::new(), running: None, folder: shell::home(&self.dir), rate, codecs, need_key: true, want_key: true, frames: tx });
             id
         };
         self.changed();
-        let r = self.session_loop(conn, tls, id, &key, &peer, &mut frames, &mut sound, &mut version, tunneled).await;
+        let r = self.session_loop(conn, tls, id, &key, &peer, &mut frames, &mut sound, &mut pictures, &mut version, tunneled, extras).await;
         {
             let mut s = self.lock();
             if s.session.as_ref().is_some_and(|x| x.id == id) {
@@ -806,24 +974,26 @@ impl Host {
     #[allow(clippy::too_many_arguments)]
     async fn session_loop(
         self: &Arc<Self>, conn: &Connection, tls: &mut secure::Stream, id: u64, key: &str, peer: &str,
-        frames: &mut mpsc::UnboundedReceiver<Frame>, sound: &mut mpsc::Receiver<Vec<u8>>, version: &mut watch::Receiver<u64>, tunneled: bool,
+        frames: &mut mpsc::UnboundedReceiver<Frame>, sound: &mut mpsc::Receiver<(u8, Vec<u8>)>, pictures: &mut mpsc::Receiver<Vec<u8>>,
+        version: &mut watch::Receiver<u64>, tunneled: bool, extras: bool,
     ) -> Result<()> {
-        write_msg(tls, &Msg::Accepted { name: self.name.clone(), android: self.android }).await?;
+        let mut offers = Self::offers(&self.lock());
+        write_msg(tls, &Msg::Accepted { name: self.name.clone(), android: self.android, offers: offers.clone() }).await?;
         let (mut r, mut w) = tokio::io::split(tls);
-        let (denied_tx, mut denied) = mpsc::channel::<()>(4);
+        let (reply_tx, mut reply) = mpsc::channel::<Msg>(16);
         // Separate from writing: acknowledgements and input must not wait behind a large frame.
         let reader = async {
             while let Ok(m) = tunnel::alive(tunneled, read_msg(&mut r)).await {
-                self.message(m, id, key, peer, (!tunneled).then_some(conn), &denied_tx);
+                self.message(m, id, key, peer, (!tunneled).then_some(conn), &reply_tx);
             }
         };
         let main = async {
-            let (mut control, mut paused) = (false, false);
+            let (mut control, mut paused, mut in_use) = (false, false, vec![]);
             let mut ping = tokio::time::interval(tunnel::PING);
             ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
-                let now = self.lock().session.as_ref().filter(|x| x.id == id).map(|x| (x.control, x.paused));
-                let Some((c, p)) = now else { bail!("{}", self.lock().message) };
+                let now = self.lock().session.as_ref().filter(|x| x.id == id).map(|x| (x.control, x.paused, x.extras.clone()));
+                let Some((c, p, e)) = now else { bail!("{}", self.lock().message) };
                 if p != paused {
                     paused = p;
                     timed(write_msg(&mut w, &Msg::Paused { on: p })).await?;
@@ -832,14 +1002,33 @@ impl Host {
                     control = c;
                     timed(write_msg(&mut w, &Msg::Control { on: c })).await?;
                 }
+                for what in Extra::ALL {
+                    let on = e.contains(&what);
+                    if on != in_use.contains(&what) {
+                        timed(write_msg(&mut w, &Msg::Extra { what, on })).await?;
+                    }
+                }
+                in_use = e;
+                let o = Self::offers(&self.lock());
+                if extras && o != offers {
+                    offers = o;
+                    timed(write_msg(&mut w, &Msg::Offers { what: offers.clone() })).await?;
+                }
                 tokio::select! {
                     biased;
                     _ = version.changed() => {}
-                    _ = denied.recv() => timed(write_msg(&mut w, &Msg::ControlDenied)).await?,
-                    Some(a) = sound.recv() => {
-                        let ok = { let s = self.lock(); s.store.sound() && s.session.as_ref().is_some_and(|x| x.id == id && !x.paused) };
+                    Some(m) = reply.recv() => timed(write_msg(&mut w, &m)).await?,
+                    Some((kind, a)) = sound.recv() => {
+                        let ok = { let s = self.lock(); s.session.as_ref().is_some_and(|x| x.id == id && !x.paused && if kind == AUDIO { s.store.sound() } else { x.extras.contains(&Extra::Microphone) }) };
                         if ok {
-                            timed(write_audio(&mut w, &a)).await?;
+                            timed(write_data(&mut w, kind, &a)).await?;
+                        }
+                    }
+                    Some(j) = pictures.recv() => {
+                        if self.wants(id, Extra::Camera) {
+                            timed(write_data(&mut w, CAMERA, &j)).await?;
+                        } else if let Some(x) = &mut self.lock().session && x.id == id {
+                            x.camera_busy = false;
                         }
                     }
                     Some(f) = frames.recv() => {
@@ -865,8 +1054,52 @@ impl Host {
         tokio::select! { r = main => r, _ = reader => Ok(()), _ = left => Ok(()) }
     }
 
-    fn message(self: &Arc<Self>, m: Msg, id: u64, key: &str, peer: &str, conn: Option<&Connection>, denied: &mpsc::Sender<()>) {
+    /// Ended from outside, by `running` being dropped, it still says so.
+    fn run_command(self: Arc<Self>, session: u64, id: u64, command: String, dir: PathBuf, reply: mpsc::Sender<Msg>) -> impl Future<Output = ()> + Send {
+        struct End(Option<(mpsc::Sender<Msg>, Msg)>);
+        impl Drop for End {
+            fn drop(&mut self) {
+                if let Some((tx, m)) = self.0.take() {
+                    // The channel can be full of output right now.
+                    tokio::spawn(async move { let _ = tx.send(m).await; });
+                }
+            }
+        }
+        let end = End(Some((reply.clone(), Msg::Exit { id, code: None, dir: dir.display().to_string() })));
+        // `end` exists even if this never gets to run.
+        async move {
+            let mut end = end;
+            let (tx, mut rx) = mpsc::channel(4);
+            let pass = async {
+                while let Some(p) = rx.recv().await {
+                    match p {
+                        shell::Piece::Text(text) => { let _ = reply.send(Msg::Output { id, text }).await; }
+                        shell::Piece::End { code, dir } => return Some((code, dir)),
+                    }
+                }
+                None
+            };
+            let run = async {
+                let r = shell::run(&command, &dir, &self.dir, &tx).await;
+                drop(tx);
+                r
+            };
+            let (r, done) = tokio::join!(run, pass);
+            if let Err(e) = r {
+                let _ = reply.send(Msg::Output { id, text: format!("{e:#}\n") }).await;
+            }
+            if let Some((code, dir)) = done {
+                if let Some(x) = self.lock().session.as_mut().filter(|x| x.id == session) {
+                    x.folder = dir.clone();
+                }
+                end.0 = Some((reply, Msg::Exit { id, code, dir: dir.display().to_string() }));
+            }
+        }
+    }
+
+    fn message(self: &Arc<Self>, m: Msg, id: u64, key: &str, peer: &str, conn: Option<&Connection>, reply: &mpsc::Sender<Msg>) {
         let mut s = self.lock();
+        let offers = Self::offers(&s);
         let allow = s.store.allow_control();
         let Some(x) = s.session.as_mut().filter(|x| x.id == id) else { return };
         match m {
@@ -897,20 +1130,13 @@ impl Host {
             }
             Msg::RequestControl { message } if !x.control => {
                 if !allow {
-                    let _ = denied.try_send(());
+                    let _ = reply.try_send(Msg::ControlDenied);
                     return;
                 }
-                let (h, key, peer, conn, denied) = (self.clone(), key.to_string(), peer.to_string(), conn.cloned(), denied.clone());
+                let (h, key, peer, conn, reply) = (self.clone(), key.to_string(), peer.to_string(), conn.cloned(), reply.clone());
                 tokio::spawn(async move {
                     let mut granted = false;
-                    // Without a connection to watch, the end of the session takes the prompt away.
-                    let gone = async {
-                        match conn {
-                            Some(c) => { c.closed().await; }
-                            None => std::future::pending().await,
-                        }
-                    };
-                    if h.ask(Ask::Control, &key, &peer, "", &message, false, gone).await.unwrap_or(false) {
+                    if h.ask(Ask::Control, &key, &peer, "", &message, false, gone(conn)).await.unwrap_or(false) {
                         let mut s = h.lock();
                         let allow = s.store.allow_control();
                         if let Some(x) = s.session.as_mut().filter(|x| x.id == id && allow) {
@@ -919,11 +1145,64 @@ impl Host {
                             granted = true;
                         }
                     }
-                    if granted { h.changed() } else { let _ = denied.try_send(()); }
+                    if granted { h.changed() } else { let _ = reply.try_send(Msg::ControlDenied); }
                 });
             }
+            Msg::Request { what, message } if !x.extras.contains(&what) => {
+                if !offers.contains(&what) {
+                    let _ = reply.try_send(Msg::ExtraDenied { what });
+                    return;
+                }
+                let (h, key, peer, conn, reply) = (self.clone(), key.to_string(), peer.to_string(), conn.cloned(), reply.clone());
+                tokio::spawn(async move {
+                    let mut granted = false;
+                    if h.ask(what.into(), &key, &peer, "", &message, false, gone(conn)).await.unwrap_or(false) {
+                        let mut s = h.lock();
+                        let offered = Self::offers(&s).contains(&what);
+                        if let Some(x) = s.session.as_mut().filter(|x| x.id == id && offered) {
+                            x.extras.push(what);
+                            x.camera_busy = false;
+                            granted = true;
+                        }
+                    }
+                    if granted { h.changed() } else { let _ = reply.try_send(Msg::ExtraDenied { what }); }
+                });
+            }
+            Msg::Release { what } => {
+                drop(s);
+                self.end_extra(what);
+            }
+            Msg::CameraAck => x.camera_busy = false,
+            Msg::Run { id: run, command } => {
+                if !x.extras.contains(&Extra::Shell) || x.paused || x.running.as_ref().is_some_and(|r| !r.is_finished()) {
+                    let _ = reply.try_send(Msg::Exit { id: run, code: None, dir: x.folder.display().to_string() });
+                    return;
+                }
+                x.command = command.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect();
+                let (h, reply, dir) = (self.clone(), reply.clone(), x.folder.clone());
+                x.running = Some(AbortOnDropHandle::new(tokio::spawn(h.run_command(id, run, command, dir, reply))));
+                drop(s);
+                self.changed();
+            }
+            Msg::StopRun => x.running = None,
             _ => {}
         }
+    }
+}
+
+/// Without a connection to watch, the end of the session takes the prompt away.
+async fn gone(conn: Option<Connection>) {
+    match conn {
+        Some(c) => { c.closed().await; }
+        None => std::future::pending().await,
+    }
+}
+
+fn uses(x: &[Extra]) -> String {
+    let n: Vec<_> = Extra::ALL.into_iter().filter(|e| x.contains(e)).map(Extra::name).collect();
+    match n.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => n.concat(),
     }
 }
 

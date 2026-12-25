@@ -12,7 +12,7 @@
 //! There is no fallback: a peer that cannot do all three cannot connect.
 use anyhow::{Context, Result, bail, ensure};
 use aws_lc_rs::{digest, hmac, signature};
-use data_encoding::{BASE32_NOPAD, HEXLOWER};
+use data_encoding::{BASE32_NOPAD, BASE64, HEXLOWER};
 use iroh::{Endpoint, EndpointId, RelayMode, SecretKey, endpoint::{Connection, presets}};
 use rustls::{
     ClientConfig, DigitallySignedStruct, DistinguishedName, Error, NamedGroup, ServerConfig, SignatureScheme,
@@ -22,6 +22,7 @@ use rustls::{
     server::danger::{ClientCertVerified, ClientCertVerifier},
     sign::CertifiedKey,
 };
+use serde::{Deserialize, Serialize};
 use std::{pin::Pin, sync::Arc};
 use tokio::{io::{AsyncRead, AsyncWrite}, net::TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
@@ -202,7 +203,54 @@ fn check(s: Stream) -> Result<Stream> {
 /// SHA-384 of the key the peer proved it holds during the handshake.
 pub fn peer_key(s: &Stream) -> Result<String> {
     let c = s.get_ref().1.peer_certificates().and_then(|c| c.first()).context("peer sent no key")?;
-    Ok(HEXLOWER.encode(digest::digest(&digest::SHA384, c.as_ref()).as_ref()))
+    Ok(fingerprint(c))
+}
+fn fingerprint(key: &[u8]) -> String {
+    HEXLOWER.encode(digest::digest(&digest::SHA384, key).as_ref())
+}
+
+const INTRO_LABEL: &[u8] = b"twin-manager introduction v1\0";
+/// Seconds.
+const INTRO_TTL: u64 = 30 * 24 * 60 * 60;
+
+/// A paired viewer's signed word for another one. It only makes a device ask its owner about pairing;
+/// it never opens anything by itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Intro {
+    /// Public key of the one who vouches, base64.
+    by: String,
+    /// Unix time.
+    until: u64,
+    signature: String,
+}
+
+impl Intro {
+    /// `key` is the newcomer's, as from [`peer_key`].
+    pub fn new(identity: &[u8], key: &str) -> Result<Self> {
+        let by = certified(identity)?.cert[0].to_vec();
+        let until = now() + INTRO_TTL;
+        let k = signature::PqdsaKeyPair::from_pkcs8(&signature::ML_DSA_87_SIGNING, identity)?;
+        let mut s = vec![0; k.algorithm().signature_len()];
+        let n = k.sign(&Self::text(key, until), &mut s)?;
+        Ok(Self { by: BASE64.encode(&by), until, signature: BASE64.encode(&s[..n]) })
+    }
+    fn text(key: &str, until: u64) -> Vec<u8> {
+        [INTRO_LABEL, key.as_bytes(), &until.to_be_bytes()].concat()
+    }
+    /// The key, like [`peer_key`], of the one who really signed this for `key`. Whether that one is
+    /// trusted, and [`Self::expired`], is for the caller to check.
+    pub fn signer(&self, key: &str) -> Option<String> {
+        let by = BASE64.decode(self.by.as_bytes()).ok()?;
+        let s = BASE64.decode(self.signature.as_bytes()).ok()?;
+        signature::UnparsedPublicKey::new(&signature::ML_DSA_87, &by).verify(&Self::text(key, self.until), &s).ok()?;
+        Some(fingerprint(&by))
+    }
+    pub fn expired(&self) -> bool {
+        self.until < now()
+    }
+}
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 /// One-time pairing code: where to connect, plus a 384-bit secret. It is useless once used.
@@ -298,6 +346,20 @@ mod tests {
         host.abort();
         let seen = seen.lock().unwrap().clone();
         (got, seen)
+    }
+
+    #[test]
+    fn introductions() {
+        let (a, b) = (generate_identity().unwrap(), generate_identity().unwrap());
+        let key = |i: &[u8]| fingerprint(&certified(i).unwrap().cert[0]);
+        let i = Intro::new(&a, &key(&b)).unwrap();
+        assert_eq!(i.signer(&key(&b)), Some(key(&a)));
+        assert!(!i.expired());
+        // Not for anybody else, no longer than signed, and nobody else's word.
+        assert_eq!(i.signer(&key(&a)), None);
+        assert_eq!(Intro { until: i.until + 1, ..i.clone() }.signer(&key(&b)), None);
+        assert_eq!(Intro { by: Intro::new(&b, &key(&b)).unwrap().by, ..i.clone() }.signer(&key(&b)), None);
+        assert!(Intro { until: 1, ..i }.expired());
     }
 
     #[tokio::test(flavor = "multi_thread")]

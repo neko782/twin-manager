@@ -130,7 +130,7 @@ class ControlService : AccessibilityService() {
         try {
             bar = ControlBar(this, l.peer, finger).also { it.show() }
         } catch (_: Exception) {
-            Core.run("revoke") // no visible off switch, no control
+            Core.run("revoke", "control") // no visible off switch, no control
         }
     }
     private fun hideBar() {

@@ -1,6 +1,6 @@
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
-use twin_core::{host::{Ask, Host, Status}, proto::*, secure, store::Device, tunnel, viewer::{Event, Viewer}};
+use twin_core::{host::{Ask, Host, Status}, proto::*, secure, store::Device, tunnel, viewer::{Event, Invite, Viewer}};
 
 fn dir(n: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("twin-test-{}-{n}", std::process::id()));
@@ -51,7 +51,7 @@ async fn paired(n: &str) -> (Arc<Host>, Arc<Viewer>, Device) {
         answer(&h, Ask::Pair, true).await
     };
     let (d, _) = tokio::join!(v.pair(&code, h.address(), |n| *number.lock().unwrap() = n), compare);
-    (h, v, d.unwrap())
+    (h, v, d.unwrap().remove(0))
 }
 
 struct Watch { tx: Option<mpsc::Sender<Msg>>, rx: mpsc::UnboundedReceiver<Event> }
@@ -103,7 +103,7 @@ async fn continue_with(h: &Host, viewer: &str, who: &[u8]) -> (Msg, bool) {
     let conn = ep.connect(h.address().unwrap(), secure::ALPN).await.unwrap();
     let mut tls = secure::dial(&conn, &store.identity_key().unwrap()).await.unwrap();
     write_msg(&mut tls, &Msg::Hello { version: VERSION, name: "x".into() }).await.unwrap();
-    write_msg(&mut tls, &Msg::Connect { codecs: vec![], relay: Some(e.relay.clone()), message: String::new(), audio: false }).await.unwrap();
+    write_msg(&mut tls, &Msg::Connect { codecs: vec![], relay: Some(e.relay.clone()), message: String::new(), audio: false, intro: None, extras: false }).await.unwrap();
     // Reached the end of the handshake, so it was refused because of who answered.
     let s = secure::dial_over(e.arrive().await.unwrap(), who).await;
     answer(h, Ask::View, true).await;
@@ -236,6 +236,104 @@ async fn strangers_and_bad_codes() {
     assert_eq!(r.unwrap_err().to_string(), "Pairing was declined");
     assert!(x.pair(&good, h.address(), |_| {}).await.unwrap_err().to_string().contains("wrong"));
     assert_eq!(h.status().devices.len(), 1);
+}
+
+/// `v` adds `x`, both by the book.
+async fn introduce(v: &Arc<Viewer>, at: iroh::EndpointAddr, x: &Viewer, yes: bool) -> (anyhow::Result<String>, anyhow::Result<Vec<Device>>) {
+    let (show, mut shown) = mpsc::unbounded_channel();
+    let (tx, answer) = tokio::sync::oneshot::channel();
+    let v = v.clone();
+    let inviting = tokio::spawn(async move { v.invite(|i| { let _ = show.send(i); }, answer).await });
+    let Some(Invite::Code(code)) = shown.recv().await else { panic!("no code") };
+    // Somebody without the code does not get in the way.
+    let wrong = secure::PairCode::new(secure::PairCode::decode(&code).unwrap().address).unwrap().encode();
+    assert!(x.pair(&wrong, Some(at.clone()), |_| panic!("compared")).await.unwrap_err().to_string().contains("wrong"));
+    let number = std::sync::Mutex::new(String::new());
+    let person = async {
+        let Some(Invite::Compare { name, number: n }) = shown.recv().await else { panic!("no number") };
+        assert_eq!(name, "Phone");
+        while number.lock().unwrap().is_empty() { tokio::time::sleep(Duration::from_millis(5)).await }
+        assert_eq!(*number.lock().unwrap(), n);
+        tx.send(yes).unwrap();
+    };
+    let (got, _) = tokio::join!(x.pair(&code, Some(at.clone()), |n| *number.lock().unwrap() = n), person);
+    let invited = inviting.await.unwrap();
+    // Closed again.
+    assert!(!matches!(tokio::time::timeout(Duration::from_secs(1), x.pair(&code, Some(at), |_| {})).await, Ok(Ok(_))));
+    (invited, got)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn introducing_another_viewer() {
+    let (h, v, d) = paired("intro").await;
+    let x = Viewer::new(&dir("intro-x"), "Phone", false).unwrap();
+    let at = v.address().await.unwrap();
+    let (a, b) = introduce(&v, at.clone(), &x, false).await;
+    assert!(a.is_err() && b.unwrap_err().to_string().contains("declined") && x.devices().is_empty());
+    let (a, b) = introduce(&v, at.clone(), &x, true).await;
+    assert_eq!(a.unwrap(), "Phone");
+    let mut to = b.unwrap();
+    let new = to.remove(0);
+    assert!(to.is_empty() && new.key == d.key && new.name == "PC" && new.intro.is_some());
+    // Not known there yet, so it cannot pass anything on.
+    let (_tx, rx) = tokio::sync::oneshot::channel();
+    assert!(x.invite(|_| {}, rx).await.is_err());
+    // Its word is for nobody else.
+    let thief = Viewer::new(&dir("intro-t"), "Phone", false).unwrap();
+    assert_eq!(Watch::start(&h, &thief, &new).ended().await, "This device is not paired");
+
+    // Asks once, even if requests are accepted automatically. The message cannot replace that question.
+    h.set_auto_accept(true);
+    let mut w = Watch::say(&h, &x, &new, "hello");
+    let p = until(&h, "prompt", |s| s.prompt.is_some()).await.prompt.unwrap();
+    assert!(p.ask == Ask::Pair && p.text.contains("\"Phone\" was added by \"Laptop\"") && !p.text.contains("hello"));
+    h.answer(p.id, true);
+    assert!(matches!(w.next().await, Event::Accepted { .. }));
+    drop(w);
+    until(&h, "left", |s| s.live.is_none()).await;
+    assert_eq!(h.status().devices.len(), 2);
+    assert!(x.devices()[0].intro.is_none(), "not needed any more");
+    let mut w = Watch::start(&h, &x, &x.devices()[0]);
+    assert!(matches!(w.next().await, Event::Accepted { .. }));
+    // Removed is removed, whatever was signed before. The other one is not affected.
+    h.remove_device(&h.status().devices.iter().find(|d| d.name == "Phone").unwrap().key);
+    w.ended().await;
+    assert_eq!(Watch::start(&h, &x, &new).ended().await, "This device is not paired");
+    h.set_auto_accept(true);
+    assert!(matches!(Watch::start(&h, &v, &d).next().await, Event::Accepted { .. }));
+}
+
+/// Whether another viewer finds this one with nothing but the code.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the internet"]
+async fn introducing_over_the_internet() {
+    drop(paired("net").await);
+    let v = Viewer::new(&std::env::temp_dir().join(format!("twin-test-{}-net-v", std::process::id())), "Laptop", true).unwrap();
+    let x = Viewer::new(&dir("net-x"), "Phone", true).unwrap();
+    let (show, mut shown) = mpsc::unbounded_channel();
+    let (tx, answer) = tokio::sync::oneshot::channel();
+    tx.send(true).unwrap();
+    let inviting = tokio::spawn(async move { v.invite(|i| { let _ = show.send(i); }, answer).await });
+    let Some(Invite::Code(code)) = shown.recv().await else { panic!("no code") };
+    tokio::time::sleep(Duration::from_secs(5)).await; // nobody types faster
+    assert_eq!(x.pair(&code, None, |_| {}).await.unwrap().len(), 1);
+    assert_eq!(inviting.await.unwrap().unwrap(), "Phone");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_paired_viewer_can_introduce() {
+    let (h, v, d) = paired("vouch").await;
+    let x = Viewer::new(&dir("vouch-x"), "Phone", false).unwrap();
+    let at = v.address().await.unwrap();
+    let new = introduce(&v, at, &x, true).await.1.unwrap().remove(0);
+    // A no is a no.
+    let mut w = Watch::start(&h, &x, &new);
+    answer(&h, Ask::Pair, false).await;
+    assert_eq!(w.ended().await, "Pairing was declined");
+    assert_eq!(h.status().devices.len(), 1);
+    h.remove_device(&h.status().devices[0].key);
+    assert_eq!(Watch::start(&h, &x, &new).ended().await, "This device is not paired");
+    assert_eq!(Watch::start(&h, &v, &d).ended().await, "This device is not paired");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -447,4 +545,92 @@ async fn accepting_automatically_survives_one_restart() {
     let h = start("");
     h.set_auto_accept(true);
     assert!(!h.status().auto_accept);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn microphone_camera_and_commands() {
+    use Extra::*;
+    let (h, v, d) = paired("extra").await;
+    h.set_extras(&Extra::ALL);
+    let ask = |what| Msg::Request { what, message: String::new() };
+    let mut w = Watch::start(&h, &v, &d);
+    answer(&h, Ask::View, true).await;
+    assert!(matches!(w.next().await, Event::Accepted { offers, .. } if offers.is_empty()), "off unless switched on");
+    let id = h.status().live.unwrap().id;
+    for what in Extra::ALL {
+        w.send(ask(what)).await;
+        assert!(matches!(w.next().await, Event::ExtraDenied(x) if x == what));
+    }
+    assert!(h.status().prompt.is_none());
+    // Nothing without permission, whatever the viewer sends or the capture code hands over.
+    w.send(Msg::Run { id: 1, command: "echo no".into() }).await;
+    assert!(matches!(w.next().await, Event::Exit { id: 1, code: None, .. }));
+    let noise: Vec<i16> = (0..9600).map(|n| (n * 7919 % 20011 - 10000) as i16).collect();
+    assert!(!h.push_microphone(id, &noise) && !h.push_camera(id, vec![1]) && !h.camera_ready(id));
+
+    for (n, (what, a)) in [(Microphone, Ask::Microphone), (Camera, Ask::Camera), (Shell, Ask::Shell)].into_iter().enumerate() {
+        h.allow_extra(what, true);
+        assert!(matches!(w.next().await, Event::Offers(o) if o.len() == n + 1));
+        w.send(ask(what)).await;
+        answer(&h, a, true).await;
+        assert!(matches!(w.next().await, Event::Extra(x, true) if x == what));
+    }
+    assert_eq!(h.status().live.unwrap().uses, "microphone, camera and commands");
+    assert!(h.push_microphone(id, &noise));
+    assert!(matches!(w.next().await, Event::Microphone(p) if p.len() == 1920));
+    assert!(h.camera_ready(id) && h.push_camera(id, vec![7; 50_000]) && !h.camera_ready(id));
+    loop { match w.next().await { Event::Microphone(_) => {}, Event::Camera(j) => break assert_eq!(j.len(), 50_000), e => panic!("{e:?}") } }
+    until(&h, "camera", |_| true).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(h.camera_ready(id), "answered");
+
+    #[cfg(unix)]
+    {
+        let mut run = async |id, command: &str| {
+            w.send(Msg::Run { id, command: command.into() }).await;
+            let mut all = String::new();
+            loop { match w.next().await {
+                Event::Output { id: i, text } if i == id => all += &text,
+                Event::Exit { id: i, code, dir } if i == id => return (all, code, dir),
+                Event::Microphone(_) => {}
+                e => panic!("{e:?}"),
+            } }
+        };
+        assert_eq!(run(2, "cd /usr; echo hello; exit 4").await, ("hello\n".into(), Some(4), "/usr".into()));
+        assert_eq!(run(3, "pwd").await.0, "/usr\n");
+        assert!(run(4, "head -c 300000 /dev/zero | tr '\\0' x").await.0.len() == 300_000);
+        assert!(h.status().live.unwrap().command.starts_with("head"));
+        // Stopped by the viewer, then by the person there.
+        w.send(Msg::Run { id: 5, command: "sleep 30".into() }).await;
+        w.send(Msg::StopRun).await;
+        assert!(matches!(w.next().await, Event::Exit { id: 5, code: None, .. }));
+        w.send(Msg::Run { id: 6, command: "sleep 30".into() }).await;
+        until(&h, "running", |s| s.live.as_ref().unwrap().command.starts_with("sleep")).await;
+    }
+    h.set_auto_accept(true);
+    h.revoke(Shell);
+    assert!(!h.status().auto_accept, "like taking back control");
+    let mut left = vec!["exit", "off"];
+    while !left.is_empty() { match w.next().await {
+        Event::Exit { id: 6, code: None, .. } => left.retain(|l| *l != "exit"),
+        Event::Extra(Shell, false) => { left.retain(|l| *l != "off"); if cfg!(not(unix)) { break } }
+        e => panic!("{e:?}"),
+    } }
+    // Paused: nothing leaves, but it stays allowed.
+    h.set_paused(true);
+    assert!(matches!(w.next().await, Event::Paused(true)));
+    assert!(!h.push_microphone(id, &noise) && !h.push_camera(id, vec![1]));
+    h.set_paused(false);
+    assert!(h.wants(id, Microphone));
+    // A no, and accepting automatically.
+    assert!(matches!(w.next().await, Event::Paused(false)));
+    h.set_auto_accept(true);
+    w.send(ask(Shell)).await;
+    assert!(matches!(w.next().await, Event::Extra(Shell, true)));
+    h.revoke_all();
+    assert!(h.status().live.unwrap().extras.is_empty());
+    for _ in 0..3 { assert!(matches!(w.next().await, Event::Extra(_, false))); }
+    w.send(ask(Camera)).await;
+    answer(&h, Ask::Camera, false).await;
+    assert!(matches!(w.next().await, Event::ExtraDenied(Camera)));
 }

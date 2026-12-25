@@ -3,6 +3,7 @@ pub mod host;
 pub mod proto;
 pub mod rate;
 pub mod secure;
+pub mod shell;
 pub mod sound;
 pub mod store;
 pub mod tunnel;

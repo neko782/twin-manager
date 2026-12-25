@@ -10,7 +10,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Handler
+import android.util.Log
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -30,6 +32,15 @@ class ShareService : Service() {
     /** What the dialog was last brought up for, see [wanted]. */
     private var opened: Long? = null
     private var asked = 0L
+    /** Android's types for the microphone and camera this service runs with now, see [need]. */
+    private var held = 0
+    private var capturing = false
+    /** Android remembers whether this was started while the app was on screen. */
+    private var seen = false
+    private var openedToHold = false
+    private var room: Sound? = null
+    private var camera: Camera? = null
+    private var usedBy = 0L
     private val onStatus: (Status) -> Unit = ::update
     private val notifications by lazy { getSystemService(NotificationManager::class.java) }
 
@@ -40,12 +51,13 @@ class ShareService : Service() {
         current = this
         notifications.createNotificationChannel(NotificationChannel("state", "Sharing status", NotificationManager.IMPORTANCE_LOW))
         notifications.createNotificationChannel(NotificationChannel("ask", "Requests", NotificationManager.IMPORTANCE_HIGH))
-        foreground(Core.status, false)
+        foreground(Core.status)
         Core.run("enabled", true)
         Core.listen(onStatus)
     }
 
     override fun onStartCommand(i: Intent?, flags: Int, id: Int): Int {
+        if (Ours.shown > 0) seen = true
         when (i?.action) {
             OFF -> Core.run("enabled", false)
             STOP -> Core.run("stop")
@@ -54,16 +66,70 @@ class ShareService : Service() {
             REVOKE -> Core.run("revoke")
             ASK_AGAIN -> Core.run("auto_accept", false)
             CAPTURE -> begin(i)
+            HOLD -> hold()
         }
         return START_NOT_STICKY
     }
 
     /** Android only lets the screen be captured while the notification is there with this type. */
     @SuppressLint("InlinedApi") // Android 13 only compares the number with the manifest
-    private fun foreground(s: Status, capturing: Boolean) = startForeground(
+    private fun foreground(s: Status) = startForeground(
         STATE, stateNotification(s),
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or if (capturing) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0,
+        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE or (if (capturing) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else 0) or held,
     )
+
+    private fun need(s: Status): Int {
+        val x = s.live?.extras.orEmpty()
+        return (if (Extra.MICROPHONE in x) ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE else 0) or
+            if (Extra.CAMERA in x) ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA else 0
+    }
+    /** Something was accepted that Android only lets start while the app is on screen. */
+    fun lacking(s: Status) = need(s) and held.inv() != 0
+    private fun tryHold(s: Status) {
+        val before = held
+        held = need(s)
+        if (held == before) return
+        try {
+            foreground(s)
+        } catch (e: Exception) {
+            Log.w("TwinManager", "not now", e)
+            held = before
+        }
+    }
+    /** The app is on screen, so it works now or not at all. */
+    private fun hold() {
+        val s = Core.now()
+        tryHold(s)
+        val l = s.live
+        if (l != null && lacking(s)) for (x in l.extras) if (x != Extra.SHELL) Core.failed(l.id, x, "Android did not allow the $x")
+        update(s)
+    }
+    /** Microphone and camera have their own switches, so they do not depend on [capture]. */
+    private fun use(s: Status) {
+        val l = s.live
+        if (l == null || l.id != usedBy) {
+            room?.stop()
+            room = null
+            camera?.stop()
+            camera = null
+            usedBy = l?.id ?: 0
+        }
+        // On Android 13 it would start and record nothing.
+        if (need(s) and held.inv() == 0 || seen || Build.VERSION.SDK_INT >= 34) tryHold(s)
+        if (l != null) {
+            if (room == null && held and ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE != 0) room = Sound(this, null, l.id).also { it.start() }
+            if (camera == null && held and ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA != 0) camera = Camera(this, l.id).also { it.start() }
+        }
+        if (!lacking(s)) openedToHold = false
+        else if (!openedToHold) {
+            openedToHold = true
+            if (!PromptActivity.visible) PromptActivity.open(this)
+            popUp({ lacking(Core.status) }) {
+                val what = Core.status.live?.extras.orEmpty().filter { it != Extra.SHELL }.joinToString(" and ")
+                tapFor("Tap to switch on the $what", "Android only allows that while Twin Manager is on the screen. ${Core.status.live?.peer} may use it.")
+            }
+        }
+    }
 
     /** What Android's screen dialog has to be shown for now: a session, or 0 for the ones to come. */
     fun wanted(s: Status): Long? {
@@ -89,7 +155,8 @@ class ShareService : Service() {
         // Consent for one session must not be used for another, unless requests are accepted automatically.
         if (capture != null || !s.autoAccept && (session == 0L || s.live?.id != session)) return
         try {
-            foreground(Core.status, true)
+            capturing = true
+            foreground(Core.status)
             val data = i.getParcelableExtra("data", Intent::class.java)!!
             val projection = getSystemService(MediaProjectionManager::class.java).getMediaProjection(i.getIntExtra("code", 0), data)!!
             screen?.release()
@@ -116,7 +183,8 @@ class ShareService : Service() {
         screen?.release()
         screen = null
         ready = false
-        foreground(s, false)
+        capturing = false
+        foreground(s)
     }
 
     private fun update(s: Status) {
@@ -137,6 +205,7 @@ class ShareService : Service() {
             stopSelf()
             return
         }
+        use(s)
         notifications.notify(STATE, stateNotification(s))
         val want = wanted(s)
         if (want == null) {
@@ -149,7 +218,7 @@ class ShareService : Service() {
         val p = s.prompt
         if (p == null) {
             asked = 0
-            if (want == null || PromptActivity.visible) notifications.cancel(ASK)
+            if (want == null && !lacking(s) || PromptActivity.visible) notifications.cancel(ASK)
         } else if (p.id != asked) {
             asked = p.id
             PromptActivity.open(this)
@@ -167,9 +236,12 @@ class ShareService : Service() {
     private fun askForScreen(session: Long) {
         val text = if (session == 0L) "Android has to ask you before Twin Manager can share the screen. Tap to answer now, so that later requests work without you."
         else "${Core.status.live?.peer} is connected, but Android has to ask you before the screen is shared. Tap to answer."
+        tapFor("Android's permission is needed", text)
+    }
+    private fun tapFor(title: String, text: String) {
         notifications.notify(ASK, Notification.Builder(this, "ask")
             .setSmallIcon(R.drawable.ic_screen)
-            .setContentTitle("Android's permission is needed")
+            .setContentTitle(title)
             .setContentText(text)
             .setStyle(Notification.BigTextStyle().bigText(text))
             .setContentIntent(PendingIntent.getActivity(this, 1, PromptActivity.intent(this), PendingIntent.FLAG_IMMUTABLE))
@@ -209,7 +281,7 @@ class ShareService : Service() {
         // Buttons here may only ever reduce access; anything that grants it needs the app.
         if (l == null) {
             b.setContentTitle("Sharing is on").setContentText(
-                if (s.autoAccept) "Paired devices can watch and control without asking" else "Paired devices can ask to see your screen"
+                if (s.autoAccept) "Paired devices can ${s.covered()} without asking" else "Paired devices can ask to see your screen"
             ).addAction(action("Turn off", OFF))
             if (s.autoAccept) b.addAction(action("Ask me again", ASK_AGAIN))
         } else {
@@ -218,11 +290,12 @@ class ShareService : Service() {
                 l.control -> "${l.peer} is controlling this phone"
                 else -> "${l.peer} is watching your screen"
             })
-            if (s.autoAccept) b.setContentText("Requests are accepted automatically")
+            val more = listOfNotNull("Also using: ${l.uses}".takeIf { l.uses.isNotEmpty() }, "Requests are accepted automatically".takeIf { s.autoAccept })
+            if (more.isNotEmpty()) b.setContentText(more.joinToString(" · "))
             b.addAction(action("Stop", STOP))
             b.addAction(if (l.paused) action("Resume", RESUME) else action("Pause", PAUSE))
-            // Android shows three buttons. Stop and Take back control switch accepting automatically off as well.
-            if (l.control) b.addAction(action("Take back control", REVOKE))
+            // Android shows three buttons. Stop and Take back switch accepting automatically off as well.
+            if (l.control || l.uses.isNotEmpty()) b.addAction(action(if (l.uses.isEmpty()) "Take back control" else "Take back", REVOKE))
             else if (s.autoAccept) b.addAction(action("Ask me again", ASK_AGAIN))
         }
         return b.build()
@@ -232,6 +305,8 @@ class ShareService : Service() {
         Core.unlisten(onStatus)
         capture?.stop()
         capture = null
+        room?.stop()
+        camera?.stop()
         screen?.release()
         screen = null
         ready = false
@@ -256,8 +331,11 @@ class ShareService : Service() {
         const val REVOKE = "revoke"
         const val ASK_AGAIN = "ask_again"
         const val CAPTURE = "capture"
+        private const val HOLD = "hold"
 
         fun on(c: Context) { c.startForegroundService(Intent(c, ShareService::class.java)) }
+        /** To be called while the app is on screen. */
+        fun hold(c: Context) { c.startService(Intent(c, ShareService::class.java).setAction(HOLD)) }
         fun capture(c: Context, session: Long, code: Int, data: Intent) {
             current?.coming = true
             c.startService(Intent(c, ShareService::class.java).setAction(CAPTURE).putExtra("session", session).putExtra("code", code).putExtra("data", data))

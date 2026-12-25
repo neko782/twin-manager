@@ -103,8 +103,10 @@ class Remote(context: Context) : ViewGroup(context), SurfaceHolder.Callback {
             picture.holder.surface?.takeIf { it.isValid }?.let { player?.surface(it) }
         }
         visibility = if (s == null) GONE else VISIBLE
-        if (!controls) keyboard(false)
-        else if (!could) {
+        if (!controls) {
+            // Not every time: the keyboard may be in use for commands.
+            if (could) keyboard(false)
+        } else if (!could) {
             requestFocus()
             // If it had the focus already, Android still believes that nothing can be typed here.
             context.getSystemService(InputMethodManager::class.java).restartInput(this)

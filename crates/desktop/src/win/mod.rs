@@ -1,3 +1,4 @@
+pub mod camera;
 pub mod capture;
 pub mod encode;
 pub mod input;
@@ -77,7 +78,12 @@ pub fn start(host: Arc<Host>) -> Arc<AtomicBool> {
     let h = host.clone();
     std::thread::spawn(move || local::run(&h));
     let h = host.clone();
-    std::thread::spawn(move || sound::run(&h));
+    std::thread::spawn(move || sound::run(&h, false));
+    let h = host.clone();
+    std::thread::spawn(move || sound::run(&h, true));
+    let h = host.clone();
+    std::thread::spawn(move || camera::run(&h));
+    host.set_extras(&twin_core::proto::Extra::ALL);
     std::thread::spawn(move || {
         let hardware = encode::hardware();
         host.set_encoders(hardware.clone());

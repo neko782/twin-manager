@@ -19,10 +19,39 @@ Download it from the [releases](https://github.com/neko782/twin-manager/releases
 2. On Linux, or in Twin Manager Server on Android: paste the code, press **Pair**. Both screens show the same number; the other person compares it and confirms.
 3. From then on: **Ask to watch**, and the other person accepts. **Ask for control** is a separate question.
 
+To watch from a second computer or phone as well, use **Add another server** in the app you already watch with, and enter its
+code in the new one. That passes on the paired devices, so they need no new codes. Each of them asks once when the new one first
+connects, also while it accepts requests automatically. The new one has its own identity and can be removed separately.
+
 Android control also needs *Settings > Accessibility > Twin Manager control*. For an app installed
 from a file, Android may first require *App info > ⋮ > Allow restricted settings*.
 
 Both sides need the same version of Twin Manager.
+
+## Microphone, camera and commands
+
+The shared device can also offer its microphone, its camera and running commands. All three are off until someone switches them on
+there: each has its own switch, and one switch is for all three. They then follow the same rules as control: each is asked for
+separately, prompts every time unless requests are accepted automatically, is shown while in use, and ends with **Take back**, **Pause** or **Stop**.
+
+- Commands run in PowerShell as the signed-in user on Windows. On Android they run in `sh` with the rights of the app only, not of the phone.
+  Only the folder carries over from one command to the next. Ending a command also ends what it started.
+- **Only allow commands to someone you would hand the unlocked device.** They can read and change files, including Twin Manager's own
+  settings and keys, so they can also get around its prompts.
+- On Android, the front or back camera is chosen on the shared phone. After a restart, Android may want a tap before the microphone or camera starts.
+
+## For agents
+
+On Linux, `twin-manager mcp` is an [MCP](https://modelcontextprotocol.io) server, with which an agent can watch and use paired devices. For Claude Code:
+
+```sh
+claude mcp add twin-manager -- /path/to/twin-manager mcp
+/path/to/twin-manager mcp pair CODE   # a code from the device, or from "Add another server"
+```
+
+It has its own identity and name (`TWIN_MANAGER_NAME`), so the device asks for it separately, shows it by name and can remove it. The
+tools are `devices`, `connect`, `disconnect`, `request`, `release`, `screenshot`, `click`, `drag`, `scroll`, `type`, `key`, `run`, `photo`
+and `listen`. What an agent sees goes to whoever runs its model.
 
 ## Updates
 
@@ -48,15 +77,15 @@ folder you can write to.
 - **Your name** in the watching app sets the name others see instead of the device's. A device that was paired under another name
   shows both, as in *Neko (laptop)*, so nobody can pose as another paired device.
 - **Accept requests automatically** is off unless the person at the shared device switches it on there. Paired devices can
-  then watch and control without asking; pairing still asks. As a safety measure it stays on through one restart of the
-  device and is off after the next. Stopping a session or taking back control also switches it off.
+  then watch, control and use whatever else is switched on without asking; pairing still asks. As a safety measure it stays on through one restart of the
+  device and is off after the next. Stopping a session or taking anything back also switches it off.
   Android asks for its own screen sharing permission once when this is switched on, and again after a restart or whenever Android ended it.
 - Whoever is at the device wins: when its own mouse is moved or its screen is touched, remote input is ignored for half a second.
 - While watched, Windows shows a bar that is always on top and can be shrunk to a dot, and Android shows a notification plus its own
   screen sharing indicator. While controlled, Android also shows a floating bar that shrinks the same way.
-- Off switches: **Stop**, **Pause**, **Take back control**, the main switch, `Ctrl+Alt+F12` on Windows, a Quick
+- Off switches: **Stop**, **Pause**, **Take back**, the main switch, `Ctrl+Alt+F12` on Windows, a Quick
   Settings tile on Android, or closing the Windows app.
-- Remote input is ignored on Twin Manager itself, so a viewer cannot approve its own requests.
+- Remote input is ignored on Twin Manager itself, so a viewer in control cannot approve its own requests. Someone allowed to run commands can.
 
 ## Through Cloudflare
 
@@ -82,7 +111,7 @@ no account, no domain, no open ports, and nothing to install or change on the ot
 ## Sound
 
 - What the shared device plays is sent along, as Opus at up to 96 kbit/s. The prompt says so, and **Share sound** on that
-  device switches it off. The microphone is never recorded.
+  device switches it off. This is not the [microphone](#microphone-camera-and-commands).
 - Android needs the *record audio* permission for this. Some apps do not let their sound be captured, and calls never are.
 - The watching app has a mute button. Sound that comes too late is dropped, so it stays with the picture.
 
@@ -96,6 +125,7 @@ Everything runs inside a TLS 1.3 session between the two devices, with a single 
 | Device identity | ML-DSA-87, both sides, pinned when pairing |
 | Traffic | AES-256-GCM, SHA-384 |
 | Pairing | one-time 384-bit secret, HMAC-SHA-384 bound to the session, valid 10 minutes, plus a number to compare |
+| Adding another server | paired like a device; its key is then signed with ML-DSA-87 by the server that adds it, valid 30 days, and only makes a device ask |
 | Updates | ML-DSA-87 signature, SHA-384 |
 
 No fallback exists. The implementation is rustls with AWS-LC; no cryptography is home-made.
@@ -108,6 +138,7 @@ What this does not protect against:
 
 - The relay and lookup servers, and Cloudflare if used, can see both IP addresses, and when and how much data flows.
 - Whoever gets into either computer's user account can read that device's keys (`device.json`).
+- Someone allowed to run commands on Windows can do what the signed-in user can, including changing this app.
 - Someone in control can do whatever the person at the device could do, apart from operating this app and,
   on Windows, administrator prompts, programs running as administrator and the lock screen.
 - It has had no independent security review.

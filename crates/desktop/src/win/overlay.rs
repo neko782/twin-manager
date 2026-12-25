@@ -23,6 +23,8 @@ enum Act {
     Stop,
     Pause(bool),
     Revoke,
+    /// Everything but watching.
+    RevokeAll,
     Shrink,
 }
 
@@ -58,8 +60,8 @@ struct View {
 /// What is not in `Status`: how the current session came about, and what was done to the bar.
 #[derive(Default)]
 struct Track {
-    /// Session and whether it had control.
-    seen: Option<(u64, bool)>,
+    /// Session and how much more than watching it had.
+    seen: Option<(u64, usize)>,
     /// The last yes given here. Without one, a session was accepted automatically.
     yes: Option<(Ask, Instant)>,
     auto_view: bool,
@@ -138,6 +140,7 @@ fn state(l: &Live) -> (u32, String, &'static str) {
     match (l.paused, l.control) {
         (true, _) => (PAUSED, format!("Paused: {} sees nothing", l.peer), "Paused"),
         (_, true) => (CONTROLLED, format!("{} is controlling this PC", l.peer), "Controlled"),
+        _ if !l.uses.is_empty() => (CONTROLLED, format!("{} is using your {}", l.peer, l.uses), "In use"),
         _ => (WATCHED, format!("{} is watching your screen", l.peer), "Watched"),
     }
 }
@@ -145,7 +148,7 @@ fn state(l: &Live) -> (u32, String, &'static str) {
 fn view(s: &Status, t: &Track) -> Option<View> {
     let b = |label: &str, act, fill, ink| Button { label: label.into(), act, fill, ink };
     if let Some(p) = &s.prompt {
-        let yes = if p.ask == Ask::Control { CONTROLLED } else { rgb(13, 130, 120) };
+        let yes = if !matches!(p.ask, Ask::Pair | Ask::View) { CONTROLLED } else { rgb(13, 130, 120) };
         let mut buttons = vec![
             b(&format!("Don't allow ({})", p.seconds_left), Act::No(p.id), rgb(55, 65, 81), WHITE),
             b(&p.yes, Act::Yes(p.id, p.ask), yes, WHITE),
@@ -165,13 +168,15 @@ fn view(s: &Status, t: &Track) -> Option<View> {
     }
     let l = s.live.as_ref()?;
     let (back, title, short) = state(l);
-    let auto = if l.control { t.auto_control } else { t.auto_view };
+    let auto = if l.control || !l.extras.is_empty() { t.auto_control } else { t.auto_view };
     let new = |kind, title, text, buttons| Some(View { kind, dot: WHITE, head: String::new(), title, text, number: String::new(), buttons, back });
     if t.small {
         // Only read out by screen readers.
         return new(Kind::Dot, if auto { format!("{short} (automatic)") } else { short.into() }, String::new(), vec![]);
     }
+    let also = format!("Also using: {}", l.uses);
     let notes = [
+        (l.control && !l.extras.is_empty() && !l.paused, also.as_str()),
         (auto, "Accepted automatically"),
         (l.control && !l.paused, "Move your mouse to interrupt"),
         (l.sound && !l.paused, "Sound is shared"),
@@ -183,7 +188,9 @@ fn view(s: &Status, t: &Track) -> Option<View> {
         b("Stop", Act::Stop, WHITE, mix(back, 0, 15)),
         b("Make this small", Act::Shrink, back, WHITE),
     ];
-    if l.control {
+    if !l.extras.is_empty() {
+        buttons.insert(0, b("Take back", Act::RevokeAll, WHITE, mix(back, 0, 15)));
+    } else if l.control {
         buttons.insert(0, b("Take back control", Act::Revoke, WHITE, mix(back, 0, 15)));
     }
     new(Kind::Bar, title, notes.join("  ·  "), buttons)
@@ -191,19 +198,19 @@ fn view(s: &Status, t: &Track) -> Option<View> {
 
 impl Track {
     fn update(&mut self, s: &Status) {
-        let now = s.live.as_ref().map(|l| (l.id, l.control));
+        let now = s.live.as_ref().map(|l| (l.id, l.control as usize + l.extras.len()));
         if now == self.seen {
             return;
         }
         let before = self.seen.filter(|b| now.is_some_and(|n| n.0 == b.0));
         // Starting can take a while after a yes, but one that led nowhere must not count for a later session.
         let said = |a| self.yes.is_some_and(|(y, t)| y == a && t.elapsed() < Duration::from_secs(30));
-        let (view, control) = (said(Ask::View), said(Ask::Control));
+        let (view, control) = (said(Ask::View), [Ask::Control, Ask::Microphone, Ask::Camera, Ask::Shell].into_iter().any(said));
         if before.is_none() {
             self.auto_view = !view;
             self.small = false;
         }
-        if now.is_some_and(|n| n.1) && !before.is_some_and(|b| b.1) {
+        if now.map_or(0, |n| n.1) > before.map_or(0, |b| b.1) {
             self.auto_control = !control;
             self.small = false;
         }
@@ -219,6 +226,7 @@ impl Act {
             Act::Stop => h.stop(),
             Act::Pause(p) => h.set_paused(p),
             Act::Revoke => h.revoke_control(),
+            Act::RevokeAll => h.revoke_all(),
             Act::Shrink => {}
         }
     }
