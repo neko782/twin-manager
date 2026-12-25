@@ -2,7 +2,7 @@ target/
 android/.gradle/
 android/**/build/
 android/local.properties
-android/app/src/main/jniLibs/
+android/*/src/main/jniLibs/
 *.keystore
 dist/
 android/signing.properties

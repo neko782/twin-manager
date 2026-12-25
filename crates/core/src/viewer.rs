@@ -1,5 +1,5 @@
 //! The device that watches.
-use crate::{clean_name, proto::*, secure::{self, PairCode}, store::{Device, Store}, tunnel::{self, Tunnel}};
+use crate::{clean_name, proto::*, secure::{self, PairCode}, sound, store::{Device, Store}, tunnel::{self, Tunnel}};
 use anyhow::{Context, Result, bail, ensure};
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use std::{path::{Path, PathBuf}, sync::{Arc, Mutex}, time::Duration};
@@ -14,6 +14,8 @@ pub enum Event {
     ControlDenied,
     Paused(bool),
     Video(Frame),
+    /// 48 kHz, 16 bit, stereo, interleaved; about 20 ms.
+    Sound(Vec<i16>),
     Ended(String),
 }
 
@@ -106,16 +108,17 @@ impl Viewer {
     }
 
     /// Runs until the session ends. Every received frame must be answered with [`Msg::Ack`].
+    /// `audio`: sound can be played; otherwise none is sent.
     /// `message` is shown to the other person instead of the usual sentence, unless it is empty.
-    pub async fn watch(&self, device: &Device, codecs: Vec<Codec>, message: String, at: Option<EndpointAddr>, mut out: mpsc::Receiver<Msg>, on: impl Fn(Event) + Send) {
-        let reason = match self.run(device, codecs, message, at, &mut out, &on).await {
+    pub async fn watch(&self, device: &Device, codecs: Vec<Codec>, audio: bool, message: String, at: Option<EndpointAddr>, mut out: mpsc::Receiver<Msg>, on: impl Fn(Event) + Send) {
+        let reason = match self.run(device, codecs, audio, message, at, &mut out, &on).await {
             Ok(r) => r,
             Err(e) => e.to_string(),
         };
         on(Event::Ended(reason));
     }
 
-    async fn run(&self, device: &Device, codecs: Vec<Codec>, message: String, at: Option<EndpointAddr>, out: &mut mpsc::Receiver<Msg>, on: &(impl Fn(Event) + Send)) -> Result<String> {
+    async fn run(&self, device: &Device, codecs: Vec<Codec>, audio: bool, message: String, at: Option<EndpointAddr>, out: &mut mpsc::Receiver<Msg>, on: &(impl Fn(Event) + Send)) -> Result<String> {
         let to = match at {
             Some(a) => a,
             None => device.address.parse::<EndpointId>()?.into(),
@@ -127,13 +130,14 @@ impl Viewer {
             None => None,
         };
         let (conn, tls) = self.open(to).await?;
-        let r = self.session(tls, device, codecs, message, expected, out, on).await;
+        let r = self.session(tls, device, codecs, audio, message, expected, out, on).await;
         conn.close(0u32.into(), b"");
         r
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn session(
-        &self, mut tls: secure::Stream, device: &Device, codecs: Vec<Codec>, message: String, expected: Option<tunnel::Expected>,
+        &self, mut tls: secure::Stream, device: &Device, codecs: Vec<Codec>, audio: bool, message: String, expected: Option<tunnel::Expected>,
         out: &mut mpsc::Receiver<Msg>, on: &(impl Fn(Event) + Send),
     ) -> Result<String> {
         const LEFT: &str = "You disconnected";
@@ -147,7 +151,7 @@ impl Viewer {
             ensure!(secure::peer_key(&s)? == key, "This is not the device you paired with. Nothing was sent.");
             anyhow::Ok(s)
         })));
-        write_msg(&mut tls, &Msg::Connect { codecs, relay, message }).await?;
+        write_msg(&mut tls, &Msg::Connect { codecs, relay, message, audio }).await?;
         // The UI drops its sender to disconnect.
         let mut first = Some(tokio::select! {
             m = read_msg(&mut tls) => m.context(LOST)?,
@@ -160,6 +164,7 @@ impl Viewer {
             tls = tokio::time::timeout(Duration::from_secs(10), t).await.context(LOST)???;
         }
         let (mut r, mut w) = tokio::io::split(tls);
+        let mut ears = sound::Decoder::new().ok();
         let read = async {
             loop {
                 let p = match first.take() {
@@ -168,6 +173,11 @@ impl Viewer {
                 };
                 match p {
                     Packet::Video(f) => on(Event::Video(f)),
+                    Packet::Audio(a) => {
+                        if let Some(Ok(pcm)) = ears.as_mut().map(|e| e.decode(&a)) {
+                            on(Event::Sound(pcm));
+                        }
+                    }
                     Packet::Msg(m) => match m {
                         Msg::Accepted { name, android } => on(Event::Accepted { name: clean_name(&name), android, cloudflare }),
                         Msg::Control { on: c } => on(Event::Control(c)),

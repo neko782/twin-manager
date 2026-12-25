@@ -10,7 +10,7 @@ for target in ("x86_64-unknown-linux-gnu", "x86_64-pc-windows-gnu", "aarch64-lin
 
 print("""Twin Manager is licensed under 0BSD. It contains the software below, under its own licenses.
 
-The Android app also contains AndroidX, Jetpack Compose and the Kotlin libraries (Apache-2.0, text below).
+The Android apps also contain AndroidX, Jetpack Compose and the Kotlin libraries (Apache-2.0, text below).
 The Windows app also contains the GCC runtime (GPL-3.0 with the GCC Runtime Library Exception) and MinGW-w64
 (permissive licenses, see https://www.mingw-w64.org).
 """)

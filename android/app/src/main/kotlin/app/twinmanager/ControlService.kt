@@ -4,17 +4,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import android.accessibilityservice.AccessibilityService
-import android.graphics.Color
-import android.graphics.PixelFormat
 import android.graphics.PointF
 import android.os.SystemClock
-import android.view.Gravity
 import android.view.KeyEvent
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
-import android.widget.Button
-import android.widget.LinearLayout
-import android.widget.TextView
 import org.json.JSONObject
 
 /**
@@ -23,11 +17,13 @@ import org.json.JSONObject
  */
 class ControlService : AccessibilityService() {
     private val finger by lazy { Finger(this) }
-    private var bar: LinearLayout? = null
+    private var bar: ControlBar? = null
+    private var barFor = 0L
     private val onStatus: (Status) -> Unit = ::showBar
 
     override fun onServiceConnected() {
         current = this
+        Core.run("can_control", true)
         Core.listen(onStatus)
     }
     override fun onUnbind(i: android.content.Intent?): Boolean {
@@ -41,6 +37,7 @@ class ControlService : AccessibilityService() {
     private fun disconnect() {
         if (current !== this) return
         current = null
+        Core.run("can_control", false)
         Core.unlisten(onStatus)
         Core.run("revoke")
         hideBar()
@@ -60,6 +57,9 @@ class ControlService : AccessibilityService() {
             // Leaving the app is fine, otherwise control would be stuck there.
             if (kind != "key" || e.getString("key") !in setOf("Back", "HomeScreen", "Recents")) return
         }
+        // The bar follows the status, which can be a moment behind. Nothing happens before it is there.
+        if (bar == null) showBar(Core.now())
+        if (bar == null) return
         when (kind) {
             "move" -> finger.move(point(e))
             "button" -> button(e)
@@ -124,36 +124,17 @@ class ControlService : AccessibilityService() {
     private fun showBar(s: Status) {
         val l = s.live
         if (l == null || !l.control) return hideBar()
-        if (bar != null) return
-        val dp = resources.displayMetrics.density
-        val view = LinearLayout(this).apply {
-            setBackgroundColor(Color.rgb(180, 83, 9))
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding((14 * dp).toInt(), 0, (6 * dp).toInt(), 0)
-            addView(TextView(context).apply {
-                text = "${l.peer} is in control"
-                setTextColor(Color.WHITE)
-                maxLines = 1
-            }, LinearLayout.LayoutParams(0, -2, 1f))
-            addView(Button(context).apply {
-                text = "Take back"
-                isAllCaps = false
-                setOnClickListener { Core.run("revoke") }
-            })
-        }
-        val p = WindowManager.LayoutParams(
-            -1, -2, WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL, PixelFormat.TRANSLUCENT,
-        ).apply { gravity = Gravity.BOTTOM }
+        if (bar != null && barFor == l.id) return
+        hideBar()
+        barFor = l.id
         try {
-            getSystemService(WindowManager::class.java).addView(view, p)
-            bar = view
+            bar = ControlBar(this, l.peer, finger).also { it.show() }
         } catch (_: Exception) {
             Core.run("revoke") // no visible off switch, no control
         }
     }
     private fun hideBar() {
-        bar?.let { getSystemService(WindowManager::class.java).removeView(it) }
+        bar?.hide()
         bar = null
     }
 

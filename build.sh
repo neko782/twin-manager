@@ -23,9 +23,10 @@ windows() {
 }
 android() {
     . ./build-env.sh
-    CARGO_TARGET_DIR=target/and cargo build "${hide[@]}" --release --target aarch64-linux-android -p twin-android
-    mkdir -p android/app/src/main/jniLibs/arm64-v8a
+    CARGO_TARGET_DIR=target/and cargo build "${hide[@]}" --release --target aarch64-linux-android -p twin-android -p twin-android-server
+    mkdir -p android/{app,server}/src/main/jniLibs/arm64-v8a
     cp target/and/aarch64-linux-android/release/libtwin_android.so android/app/src/main/jniLibs/arm64-v8a/
+    cp target/and/aarch64-linux-android/release/libtwin_android_server.so android/server/src/main/jniLibs/arm64-v8a/
     if [ ! -f android/release.keystore ]; then
         pw=$(head -c 24 /dev/urandom | base64 | tr -dc A-Za-z0-9)
         (umask 077; echo "password=$pw" > android/signing.properties)
@@ -34,6 +35,7 @@ android() {
     fi
     (cd android && ANDROID_HOME=${ANDROID_HOME:-$HOME/Android/Sdk} ./gradlew -q assembleRelease)
     cp android/app/build/outputs/apk/release/app-release.apk dist/twin-manager-android.apk
+    cp android/server/build/outputs/apk/release/server-release.apk dist/twin-manager-server-android.apk
 }
 for t in "$@"; do "$t"; done
 ls -lh dist

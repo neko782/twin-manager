@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 v=${1:?version} notes=${2:?notes}
 key=${TWIN_MANAGER_KEY:-$HOME/.local/share/twin-manager-release/update.key}
-files=(twin-manager-linux twin-manager-windows.exe twin-manager-android.apk)
+files=(twin-manager-linux twin-manager-windows.exe twin-manager-android.apk twin-manager-server-android.apk)
 
 [[ $v =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "The version must look like 1.2.3"; exit 1; }
 [ -z "$(git status --porcelain)" ] || { echo "Commit or remove your changes first"; exit 1; }

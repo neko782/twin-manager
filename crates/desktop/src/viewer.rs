@@ -2,8 +2,8 @@
 use crate::{AMBER, TEAL, switch};
 use anyhow::Result;
 use eframe::egui::{self, Color32, Key, Modifiers, Pos2, Rect, RichText, vec2};
-use crate::decode::{self, Decoder};
-use std::sync::{Arc, Mutex};
+use crate::{decode::{self, Decoder}, sound::Player};
+use std::sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}};
 use tokio::{runtime::Handle, sync::mpsc};
 use twin_core::{proto::{Codec, InputEvent, Msg}, store::Device, tunnel, viewer::{Event, Viewer}};
 
@@ -25,6 +25,8 @@ struct Shared {
     note: String,
     /// What is being received, shown as a tooltip.
     stream: String,
+    /// Some has arrived, so the mute button makes sense.
+    sound: bool,
     ended: Option<String>,
 }
 
@@ -37,6 +39,7 @@ struct Session {
     held: [bool; 3],
     /// To send when asking for control.
     message: String,
+    muted: Arc<AtomicBool>,
 }
 
 enum Pairing {
@@ -57,6 +60,7 @@ pub struct App {
     session: Option<Session>,
     note: String,
     remove: Option<Device>,
+    muted: Arc<AtomicBool>,
     codecs: Arc<std::sync::OnceLock<Vec<Codec>>>,
     updates: crate::update::Updates,
 }
@@ -93,6 +97,7 @@ impl App {
             session: None,
             note: String::new(),
             remove: None,
+            muted: Default::default(),
         })
     }
 
@@ -120,15 +125,37 @@ impl App {
         let reply = tx.downgrade();
         let codecs = self.codecs.clone();
         let message = self.message.clone();
+        let muted = self.muted.clone();
         self.rt.spawn(async move {
             let codecs = tokio::task::spawn_blocking(move || codecs.get_or_init(decode::hardware).clone()).await.unwrap_or_default();
             let decoder = Mutex::new(None::<Decoder>);
+            // Sound has its own thread: opening an output can take a while, and the picture must not wait.
+            let (sound, pieces) = std::sync::mpsc::channel::<Vec<i16>>();
+            std::thread::spawn(move || {
+                let mut player = None::<Player>;
+                let mut retry = std::time::Instant::now();
+                for p in pieces {
+                    if player.as_ref().is_none_or(Player::failed) && retry <= std::time::Instant::now() {
+                        retry = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                        player = Player::new(muted.clone()).inspect_err(|e| eprintln!("sound: {e:#}")).ok();
+                    }
+                    if let Some(o) = &player {
+                        o.play(&p);
+                    }
+                }
+            });
             let send = |m| {
                 if let Some(t) = reply.upgrade() {
                     let _ = t.try_send(m);
                 }
             };
-            v.watch(&d, codecs, message, None, rx, |e| {
+            v.watch(&d, codecs, true, message, None, rx, |mut e| {
+                if let Event::Sound(p) = &mut e {
+                    let _ = sound.send(std::mem::take(p));
+                    if std::mem::replace(&mut s.lock().unwrap().sound, true) {
+                        return;
+                    }
+                }
                 if let Event::Video(f) = &e {
                     let mut slot = decoder.lock().unwrap();
                     let img = match decode::frame(&mut slot, f) {
@@ -149,7 +176,7 @@ impl App {
                 }
                 let mut s = s.lock().unwrap();
                 match e {
-                    Event::Video(_) => {}
+                    Event::Video(_) | Event::Sound(_) => {}
                     Event::Accepted { android, cloudflare, .. } => {
                         s.cloudflare = cloudflare;
                         if cloudflare {
@@ -178,7 +205,7 @@ impl App {
                 ctx.request_repaint();
             }).await;
         });
-        self.session = Some(Session { device, tx, shared, texture: None, pointer: None, held: [false; 3], message: String::new() });
+        self.session = Some(Session { device, tx, shared, texture: None, pointer: None, held: [false; 3], message: String::new(), muted: self.muted.clone() });
     }
 
     fn home(&mut self, ui: &mut egui::Ui) {
@@ -256,6 +283,8 @@ impl App {
             Some(tunnel::State::Ready(_)) => ui.label(RichText::new("Ready. New sessions go through Cloudflare, encrypted from device to device.").color(TEAL)),
             Some(tunnel::State::Failed(e)) => ui.label(RichText::new(format!("No tunnel, trying again: {e}. Sessions connect the usual way until then.")).color(AMBER)),
         };
+        ui.add_space(16.0);
+        self.updates.check_button(ui);
         if let Some(d) = self.remove.clone() {
             let m = egui::Modal::new(egui::Id::unique("remove")).show(ui.ctx(), |ui| {
                 ui.label(format!("Remove {}? You will need a new pairing code to watch it again.", d.name));
@@ -288,8 +317,10 @@ impl eframe::App for App {
         } else {
             egui::CentralPanel::default().show(ui, |ui| {
                 let busy = matches!(*self.pairing.lock().unwrap(), Pairing::Busy(_));
-                self.updates.show(ui, busy, || {});
-                self.home(ui)
+                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    self.updates.show(ui, busy, || {});
+                    self.home(ui)
+                });
             });
         }
     }
@@ -305,9 +336,9 @@ impl Session {
 
     /// Returns the reason once the session is over.
     fn show(&mut self, ui: &mut egui::Ui) -> Option<String> {
-        let (image, accepted, android, control, asked, paused, note, ended, stream) = {
+        let (image, accepted, android, control, asked, paused, note, ended, stream, sound) = {
             let mut s = self.shared.lock().unwrap();
-            (s.image.take(), s.accepted, s.android, s.control, s.asked, s.paused, s.note.clone(), s.ended.take(), s.stream.clone())
+            (s.image.take(), s.accepted, s.android, s.control, s.asked, s.paused, s.note.clone(), s.ended.take(), s.stream.clone(), s.sound)
         };
         if ended.is_some() {
             return ended;
@@ -354,6 +385,12 @@ impl Session {
                     }
                     if !asked {
                         message_box(ui, &mut self.message, "Your message (optional)", 260.0);
+                    }
+                }
+                if sound {
+                    let muted = self.muted.load(Ordering::Relaxed);
+                    if ui.button(if muted { "Unmute" } else { "Mute" }).clicked() {
+                        self.muted.store(!muted, Ordering::Relaxed);
                     }
                 }
                 ui.label(RichText::new(note).weak());

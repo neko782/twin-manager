@@ -20,7 +20,7 @@ async fn until(h: &Host, what: &str, f: impl Fn(&Status) -> bool) -> Status {
 }
 
 async fn host(n: &str) -> Arc<Host> {
-    let h = Host::new(tokio::runtime::Handle::current(), &dir(n), "PC", false, false).unwrap();
+    let h = Host::new(tokio::runtime::Handle::current(), &dir(n), "PC", false, false, "boot 1").unwrap();
     h.set_encoders(vec![Codec::Hevc]);
     assert!(!h.status().enabled, "must start switched off");
     h.set_enabled(true);
@@ -62,7 +62,7 @@ impl Watch {
         let (tx, out) = mpsc::channel(64);
         let (etx, rx) = mpsc::unbounded_channel();
         let (v, d, at) = (v.clone(), d.clone(), h.address());
-        tokio::spawn(async move { v.watch(&d, vec![Codec::Hevc, Codec::Av1], message, at, out, |e| { let _ = etx.send(e); }).await });
+        tokio::spawn(async move { v.watch(&d, vec![Codec::Hevc, Codec::Av1], true, message, at, out, |e| { let _ = etx.send(e); }).await });
         Self { tx: Some(tx), rx }
     }
     async fn next(&mut self) -> Event {
@@ -103,7 +103,7 @@ async fn continue_with(h: &Host, viewer: &str, who: &[u8]) -> (Msg, bool) {
     let conn = ep.connect(h.address().unwrap(), secure::ALPN).await.unwrap();
     let mut tls = secure::dial(&conn, &store.identity_key().unwrap()).await.unwrap();
     write_msg(&mut tls, &Msg::Hello { version: VERSION, name: "x".into() }).await.unwrap();
-    write_msg(&mut tls, &Msg::Connect { codecs: vec![], relay: Some(e.relay.clone()), message: String::new() }).await.unwrap();
+    write_msg(&mut tls, &Msg::Connect { codecs: vec![], relay: Some(e.relay.clone()), message: String::new(), audio: false }).await.unwrap();
     // Reached the end of the handshake, so it was refused because of who answered.
     let s = secure::dial_over(e.arrive().await.unwrap(), who).await;
     answer(h, Ask::View, true).await;
@@ -287,7 +287,7 @@ async fn typed_messages() {
     // Cannot fake the layout, hide or reorder anything, or push the rest out of view.
     let mut w = Watch::say(&h, &v, &d, &format!(" Can I\n\nhelp\u{202e} you?{}", "!".repeat(500)));
     let p = until(&h, "prompt", |s| s.prompt.is_some()).await.prompt.unwrap();
-    assert_eq!(p.title, "Share your screen?");
+    assert_eq!(p.title, "Share your screen and sound?");
     let text = p.text.strip_prefix("\"Laptop\" says: ").unwrap();
     assert!(text.starts_with("Can I help you?!") && text.chars().count() == twin_core::MESSAGE_LIMIT, "{text}");
     h.answer(p.id, true);
@@ -337,4 +337,114 @@ async fn alias() {
     let _w = Watch::start(&h, &v, &d);
     let p = until(&h, "prompt", |s| s.prompt.is_some()).await.prompt.unwrap();
     assert!(p.text.starts_with("\"Laptop\" wants"), "{}", p.text);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sound() {
+    let (h, v, d) = paired("sound").await;
+    let mut w = Watch::start(&h, &v, &d);
+    let p = until(&h, "prompt", |s| s.prompt.is_some()).await.prompt.unwrap();
+    assert!(p.title.contains("sound") && p.text.contains("hear"));
+    h.answer(p.id, true);
+    w.next().await;
+    let l = until(&h, "live", |s| s.live.is_some()).await.live.unwrap();
+    assert!(l.sound && h.wants_sound(l.id) && !h.wants_sound(l.id + 1));
+    let noise: Vec<i16> = (0..9600).map(|i| ((i * 7919) % 20000 - 10000) as i16).collect();
+    assert!(h.push_sound(l.id, &noise));
+    for _ in 0..5 {
+        let Event::Sound(s) = w.next().await else { panic!() };
+        assert_eq!(s.len(), 1920);
+    }
+    // Neither a pause nor the switch lets anything through.
+    h.set_paused(true);
+    assert!(!h.push_sound(l.id, &noise));
+    assert!(matches!(w.next().await, Event::Paused(true)));
+    h.set_paused(false);
+    assert!(matches!(w.next().await, Event::Paused(false)));
+    h.set_share_sound(false);
+    assert!(!h.push_sound(l.id, &noise) && !h.status().live.unwrap().sound);
+    w.tx = None;
+    until(&h, "gone", |s| s.live.is_none()).await;
+    let _w = Watch::start(&h, &v, &d);
+    let p = until(&h, "prompt", |s| s.prompt.is_some()).await.prompt.unwrap();
+    assert!(!p.title.contains("sound") && !p.text.contains("hear"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_person_at_the_device_wins() {
+    let (h, v, d) = paired("local").await;
+    let mut w = Watch::start(&h, &v, &d);
+    answer(&h, Ask::View, true).await;
+    w.next().await;
+    h.local_input();
+    assert_eq!(input(&h), None, "nothing to let go without control");
+    w.send(Msg::RequestControl { message: String::new() }).await;
+    answer(&h, Ask::Control, true).await;
+    assert!(matches!(w.next().await, Event::Control(true)));
+    w.send(click()).await;
+    assert!(matches!(input(&h), Some(InputEvent::Button { .. })));
+    h.local_input();
+    assert_eq!(input(&h), Some(InputEvent::ReleaseAll));
+    w.send(click()).await;
+    assert_eq!(input(&h), None);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    w.send(click()).await;
+    assert!(matches!(input(&h), Some(InputEvent::Button { .. })));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn accepting_automatically() {
+    let (h, v, d) = paired("auto").await;
+    h.set_auto_accept(true);
+    let s = h.status();
+    assert!(s.auto_accept && s.auto_accept_restarts == 1);
+    let mut w = Watch::start(&h, &v, &d);
+    assert!(matches!(w.next().await, Event::Accepted { .. }));
+    w.send(Msg::RequestControl { message: String::new() }).await;
+    assert!(matches!(w.next().await, Event::Control(true)));
+    // The viewer letting go is no reason to stop.
+    w.send(Msg::ReleaseControl).await;
+    assert!(matches!(w.next().await, Event::Control(false)));
+    assert!(h.status().auto_accept);
+    // Without the permission it needs, control has to be asked for.
+    h.set_can_control(false);
+    w.send(Msg::RequestControl { message: String::new() }).await;
+    answer(&h, Ask::Control, false).await;
+    assert!(matches!(w.next().await, Event::ControlDenied));
+    // Stopping is, or the viewer would be back a moment later.
+    h.stop();
+    w.ended().await;
+    assert!(!h.status().auto_accept);
+    let _w = Watch::start(&h, &v, &d);
+    answer(&h, Ask::View, false).await;
+    // Strangers still cannot get in, and pairing still asks.
+    h.set_auto_accept(true);
+    let x = Viewer::new(&dir("auto-x"), "Stranger", false).unwrap();
+    assert_eq!(Watch::start(&h, &x, &d).ended().await, "This device is not paired");
+    h.start_pairing();
+    let code = h.status().pairing_code.unwrap();
+    let (r, _) = tokio::join!(x.pair(&code, h.address(), |_| {}), answer(&h, Ask::Pair, false));
+    assert!(r.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn accepting_automatically_survives_one_restart() {
+    let d = dir("restart");
+    let start = |boot: &str| Host::new(tokio::runtime::Handle::current(), &d, "PC", false, false, boot).unwrap();
+    start("a").set_auto_accept(true);
+    // Opening the app again is not a restart.
+    let s = start("a").status();
+    assert!(s.auto_accept && s.auto_accept_restarts == 1);
+    for _ in 0..2 {
+        let s = start("b").status();
+        assert!(s.auto_accept && s.auto_accept_restarts == 0);
+    }
+    assert!(!start("c").status().auto_accept);
+    assert!(!start("b").status().auto_accept);
+    // If restarts cannot be counted, it stays off.
+    start("a").set_auto_accept(true);
+    assert!(!start("").status().auto_accept);
+    let h = start("");
+    h.set_auto_accept(true);
+    assert!(!h.status().auto_accept);
 }

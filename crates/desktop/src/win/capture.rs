@@ -62,11 +62,12 @@ impl Grabber {
     fn grab(&mut self) -> Option<&[u8]> {
         let ((sw, sh), (w, h)) = (self.source, self.size);
         unsafe {
-            let rop = ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0);
+            // Not CAPTUREBLT: Windows takes the cursor off the screen for each such copy, so it flickers.
+            // Transparent windows are included without it since Windows 8.
             let ok = if (sw, sh) == (w, h) {
-                BitBlt(self.mem, 0, 0, w, h, Some(self.screen), 0, 0, rop).is_ok()
+                BitBlt(self.mem, 0, 0, w, h, Some(self.screen), 0, 0, SRCCOPY).is_ok()
             } else {
-                StretchBlt(self.mem, 0, 0, w, h, Some(self.screen), 0, 0, sw, sh, rop).as_bool()
+                StretchBlt(self.mem, 0, 0, w, h, Some(self.screen), 0, 0, sw, sh, SRCCOPY).as_bool()
             };
             if !ok {
                 return None;

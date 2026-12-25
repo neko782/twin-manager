@@ -1,0 +1,4 @@
+<resources>
+    <color name="brand">#0D9488</color>
+    <style name="Theme.Twin" parent="android:Theme.Material.Light.NoActionBar" />
+</resources>

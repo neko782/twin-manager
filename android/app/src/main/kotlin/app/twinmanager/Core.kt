@@ -13,15 +13,19 @@ import org.json.JSONObject
 import kotlin.concurrent.thread
 
 data class Prompt(val id: Long, val ask: String, val title: String, val text: String, val yes: String, val seconds: Long)
-data class Live(val id: Long, val peer: String, val control: Boolean, val paused: Boolean)
+data class Live(val id: Long, val peer: String, val control: Boolean, val paused: Boolean, val sound: Boolean)
 data class Peer(val key: String, val name: String)
-/** state: none, available, downloading, ready or failed. */
+/** state: none, checking, up_to_date, check_failed, available, downloading, ready or failed. */
 data class Update(val state: String, val version: String, val notes: String, val percent: Int, val path: String, val error: String)
 data class Status(
     val enabled: Boolean = false,
     val online: Boolean = false,
     val allowControl: Boolean = true,
     val autostart: Boolean = true,
+    val shareSound: Boolean = true,
+    val autoAccept: Boolean = false,
+    /** Restarts of the phone that [autoAccept] still survives. */
+    val autoRestarts: Int = 0,
     val code: String? = null,
     val codeSeconds: Long = 0,
     val prompt: Prompt? = null,
@@ -37,17 +41,21 @@ data class Plan(val ready: Boolean, val paused: Boolean, val key: Boolean, val c
 object Core {
     init { System.loadLibrary("twin_android") }
 
-    private external fun nInit(context: Context, dir: String, name: String): String?
+    private external fun nInit(context: Context, dir: String, name: String, boot: String): String?
     private external fun nStatus(): String?
     private external fun nUpdate(): String?
+    private external fun nVersion(): String
     private external fun nWait(ms: Int)
     private external fun nDo(what: String, arg: String)
     private external fun nFrame(session: Long, codec: Int, key: Boolean, w: Int, h: Int, data: ByteArray): Boolean
+    private external fun nWantsSound(session: Long): Boolean
+    private external fun nSound(session: Long, pcm: ShortArray, n: Int): Boolean
     private external fun nPlan(session: Long, wait: Int, out: IntArray): Boolean
     private external fun nEncoders(mask: Int)
     private external fun nCodecFailed(session: Long, codec: Int): Boolean
     private external fun nInput(ms: Int): String?
 
+    val version by lazy { nVersion() }
     var status by mutableStateOf(Status())
         private set
     var error by mutableStateOf<String?>(null)
@@ -56,9 +64,11 @@ object Core {
 
     fun start(app: Application) {
         val name = Settings.Global.getString(app.contentResolver, Settings.Global.DEVICE_NAME) ?: Build.MODEL
-        error = nInit(app, app.filesDir.resolve("core").path, name)
+        val boot = Settings.Global.getString(app.contentResolver, Settings.Global.BOOT_COUNT).orEmpty()
+        error = nInit(app, app.filesDir.resolve("core").path, name, boot)
         if (error != null) return
         nEncoders(Codecs.hardwareMask())
+        run("can_control", false) // until ControlService runs
         status = read()
         val main = android.os.Handler(app.mainLooper)
         thread(name = "status", isDaemon = true) {
@@ -102,6 +112,9 @@ object Core {
 
     fun run(what: String, arg: Any = "") = nDo(what, arg.toString())
     fun frame(session: Long, codec: Int, key: Boolean, w: Int, h: Int, data: ByteArray) = nFrame(session, codec, key, w, h, data)
+    fun wantsSound(session: Long) = nWantsSound(session)
+    /** False: stop capturing sound. */
+    fun sound(session: Long, pcm: ShortArray, n: Int) = nSound(session, pcm, n)
     /** What to capture next; null once the session is over. */
     fun plan(session: Long, wait: Int): Plan? {
         val v = IntArray(7)
@@ -116,15 +129,16 @@ object Core {
         val devices = j.getJSONArray("devices")
         return Status(
             j.getBoolean("enabled"), j.getBoolean("online"), j.getBoolean("allow_control"), j.getBoolean("autostart"),
+            j.getBoolean("share_sound"), j.getBoolean("auto_accept"), j.getInt("auto_accept_restarts"),
             if (j.isNull("pairing_code")) null else j.getString("pairing_code"), j.getLong("pairing_seconds"),
             j.optJSONObject("prompt")?.run {
                 Prompt(getLong("id"), getString("ask"), getString("title"), getString("text"), getString("yes"), getLong("seconds_left"))
             },
-            j.optJSONObject("live")?.run { Live(getLong("id"), getString("peer"), getBoolean("control"), getBoolean("paused")) },
+            j.optJSONObject("live")?.run { Live(getLong("id"), getString("peer"), getBoolean("control"), getBoolean("paused"), getBoolean("sound")) },
             List(devices.length()) { devices.getJSONObject(it).run { Peer(getString("key"), getString("name")) } },
             j.getString("message"),
             nUpdate()?.let { JSONObject(it) }?.takeIf { it.getString("state") != "none" }?.run {
-                Update(getString("state"), getString("version"), optString("notes"), optInt("percent"), optString("path"), optString("error"))
+                Update(getString("state"), optString("version"), optString("notes"), optInt("percent"), optString("path"), optString("error"))
             },
         )
     }

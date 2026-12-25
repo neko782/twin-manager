@@ -16,7 +16,10 @@ const KEY: &[u8] = include_bytes!("update.pub");
 const CONTEXT: &[u8] = b"twin-manager update list v1\0";
 const MAX_SIZE: u64 = 400 << 20;
 
-const FILE: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+/// What the Android server app is updated with.
+pub const ANDROID_SERVER: &str = "twin-manager-server-android.apk";
+/// What this app is updated with, except the Android server.
+pub const FILE: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
     Some("twin-manager-linux")
 } else if cfg!(all(windows, target_arch = "x86_64")) {
     Some("twin-manager-windows.exe")
@@ -68,6 +71,10 @@ pub fn check(key: &[u8], list: &[u8], sig: &[u8], current: &str) -> Result<Optio
 pub enum State {
     /// Nothing newer is known.
     None,
+    /// These three only after [`Updater::check_now`].
+    Checking,
+    UpToDate,
+    CheckFailed { error: String },
     Available { version: String, notes: String },
     Downloading { version: String, percent: u8 },
     /// Downloaded and checked; the app can install it.
@@ -78,18 +85,20 @@ pub enum State {
 pub struct Updater {
     rt: tokio::runtime::Handle,
     dir: PathBuf,
+    file: Option<&'static str>,
     found: Mutex<Option<List>>,
     state: Mutex<State>,
     changed: Box<dyn Fn() + Send + Sync>,
 }
 
 impl Updater {
-    /// Looks for updates now and twice a day. Development builds never look.
-    pub fn new(rt: tokio::runtime::Handle, data: &Path, changed: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
-        let u = Arc::new(Self { rt: rt.clone(), dir: data.join("update"), found: Mutex::new(None), state: Mutex::new(State::None), changed: Box::new(changed) });
+    /// Looks for updates now and twice a day. Development builds only look when asked. `file` is the
+    /// app's name in a release, usually [`FILE`].
+    pub fn new(rt: tokio::runtime::Handle, data: &Path, file: Option<&'static str>, changed: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+        let u = Arc::new(Self { rt: rt.clone(), dir: data.join("update"), file, found: Mutex::new(None), state: Mutex::new(State::None), changed: Box::new(changed) });
         // Whatever was left from last time is either installed or old.
         let _ = std::fs::remove_dir_all(&u.dir);
-        if let (Some(file), false) = (FILE, cfg!(debug_assertions)) {
+        if let (Some(file), false) = (file, cfg!(debug_assertions)) {
             let weak = Arc::downgrade(&u);
             rt.spawn(async move {
                 loop {
@@ -97,10 +106,8 @@ impl Updater {
                     let Some(u) = weak.upgrade() else { return };
                     // Being offline is normal, so a failed look stays silent.
                     let ok = found.is_ok();
-                    if let Ok(Some(l)) = found && matches!(u.state(), State::None | State::Available { .. }) {
-                        let s = State::Available { version: l.version.clone(), notes: l.notes.clone() };
-                        *u.found.lock().unwrap() = Some(l);
-                        u.set(s);
+                    if let Ok(Some(l)) = found {
+                        u.offer(l);
                     }
                     drop(u);
                     tokio::time::sleep(Duration::from_secs(if ok { 12 * 3600 } else { 60 })).await;
@@ -112,6 +119,37 @@ impl Updater {
 
     pub fn state(&self) -> State {
         self.state.lock().unwrap().clone()
+    }
+
+    fn offer(&self, l: List) {
+        if matches!(self.state(), State::Downloading { .. } | State::Ready { .. } | State::Failed { .. }) {
+            return;
+        }
+        let s = State::Available { version: l.version.clone(), notes: l.notes.clone() };
+        *self.found.lock().unwrap() = Some(l);
+        self.set(s);
+    }
+
+    /// Looks right away because someone asked, and says what came of it.
+    pub fn check_now(self: &Arc<Self>) {
+        if matches!(self.state(), State::Checking | State::Downloading { .. } | State::Ready { .. }) {
+            return;
+        }
+        self.set(State::Checking);
+        let u = self.clone();
+        self.rt.spawn(async move {
+            let found = match u.file {
+                Some(f) => find(f).await,
+                None => Err(anyhow::anyhow!("There are no updates for this system")),
+            };
+            match found {
+                Ok(Some(l)) => u.offer(l),
+                // The regular look may have been faster.
+                _ if u.state() != State::Checking => {}
+                Ok(None) => u.set(State::UpToDate),
+                Err(e) => u.set(State::CheckFailed { error: format!("Could not look for updates: {e:#}") }),
+            }
+        });
     }
 
     fn set(&self, s: State) {
@@ -133,7 +171,7 @@ impl Updater {
         if !matches!(self.state(), State::Available { .. } | State::Failed { .. }) {
             return;
         }
-        let (Some(l), Some(name)) = (self.found.lock().unwrap().clone(), FILE) else { return };
+        let (Some(l), Some(name)) = (self.found.lock().unwrap().clone(), self.file) else { return };
         self.set(State::Downloading { version: l.version.clone(), percent: 0 });
         let u = self.clone();
         self.rt.spawn(async move {
@@ -331,7 +369,7 @@ mod tests {
         let c = client(true).unwrap();
         let (list, sig) = (small(&c, "update.json").await.unwrap(), small(&c, "update.sig").await.unwrap());
         let l = check(KEY, &list, &sig, "0.0.0").unwrap().unwrap();
-        for f in ["twin-manager-linux", "twin-manager-windows.exe", "twin-manager-android.apk"] {
+        for f in ["twin-manager-linux", "twin-manager-windows.exe", "twin-manager-android.apk", ANDROID_SERVER] {
             assert!(l.files.contains_key(f), "{f}");
         }
     }

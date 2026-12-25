@@ -10,7 +10,7 @@ fn main() {
             GetWindowRect(o, &mut r).unwrap();
             let p = windows::Win32::Foundation::POINT { x: r.left + 20, y: r.top + 20 };
             let top = GetWindowLongW(o, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
-            println!("overlay {r:?} topmost={top} hit={} first={}", GetAncestor(WindowFromPoint(p), GA_ROOT) == o, GetTopWindow(None).is_ok_and(|t| t == o));
+            println!("overlay {r:?} visible={} topmost={top} hit={} first={}", IsWindowVisible(o).as_bool(), GetAncestor(WindowFromPoint(p), GA_ROOT) == o, GetTopWindow(None).is_ok_and(|t| t == o));
         }
         return;
     }
@@ -24,6 +24,21 @@ fn main() {
                 PostMessageW(Some(w), m, Default::default(), at).unwrap();
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
+        }
+        return;
+    }
+    if want == "cursor" {
+        let mut p = Default::default();
+        unsafe { GetCursorPos(&mut p).unwrap() };
+        println!("{} {}", p.x, p.y);
+        return;
+    }
+    // `size W H`: resizes the main window.
+    if want == "size" {
+        let n: Vec<i32> = std::env::args().skip(2).map(|a| a.parse().unwrap()).collect();
+        unsafe {
+            let w = FindWindowW(w!("Window Class"), w!("Twin Manager")).unwrap();
+            SetWindowPos(w, None, 0, 0, n[0], n[1], SWP_NOMOVE | SWP_NOZORDER).unwrap();
         }
         return;
     }

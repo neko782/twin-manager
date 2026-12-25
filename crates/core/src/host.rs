@@ -1,6 +1,6 @@
 //! The device being shared. Every permission check happens here, against local state, so the
 //! switches take effect immediately whatever the network or the viewer is doing.
-use crate::{clean_message, clean_name, proto::*, rate::Rate, secure::{self, PairCode}, store::{Device, Store}, tunnel::{self, Relay}};
+use crate::{clean_message, clean_name, proto::*, rate::Rate, sound, secure::{self, PairCode}, store::{Device, Store}, tunnel::{self, Relay}};
 use anyhow::{Result, bail, ensure};
 use iroh::{Endpoint, EndpointAddr, endpoint::{Connection, ConnectionError}};
 use serde::Serialize;
@@ -17,6 +17,8 @@ const PAIR_TTL: Duration = Duration::from_secs(10 * 60);
 const PROMPT_TTL: Duration = Duration::from_secs(45);
 /// After a "no" the same device cannot ask again for this long, so prompts cannot be used to nag.
 const COOLDOWN: Duration = Duration::from_secs(30);
+/// After somebody used the device's own mouse or screen, remote input is ignored for this long.
+const LOCAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -27,18 +29,21 @@ pub enum Ask {
 }
 
 impl Ask {
-    pub fn title(self) -> &'static str {
+    /// `sound`: it would be shared as well.
+    pub fn title(self, sound: bool) -> &'static str {
         match self {
+            Ask::View if sound => "Share your screen and sound?",
             Ask::Pair => "Pair this device?",
             Ask::View => "Share your screen?",
             Ask::Control => "Allow control?",
         }
     }
     /// `message` is what the other person typed. The title and buttons always say what is really asked.
-    pub fn text(self, peer: &str, number: &str, message: &str) -> String {
+    pub fn text(self, peer: &str, number: &str, message: &str, sound: bool) -> String {
         match self {
             Ask::View | Ask::Control if !message.is_empty() => format!("\"{peer}\" says: {message}"),
             Ask::Pair => format!("\"{peer}\" used your pairing code. Only pair if its screen shows this same number:\n\n{number}"),
+            Ask::View if sound => format!("\"{peer}\" wants to see everything on your screen and hear what this device plays. You can pause or stop at any time."),
             Ask::View => format!("\"{peer}\" wants to see everything on your screen. You can pause or stop at any time."),
             Ask::Control => format!("\"{peer}\" wants to use this device: tap, click and type. You can take control back at any time."),
         }
@@ -69,6 +74,8 @@ pub struct Live {
     pub peer: String,
     pub control: bool,
     pub paused: bool,
+    /// Sound is being shared too.
+    pub sound: bool,
 }
 
 /// What the capture code should do right now.
@@ -94,6 +101,11 @@ pub struct Status {
     pub allow_control: bool,
     /// Whether the app opens with the system. Acting on it is up to the app.
     pub autostart: bool,
+    pub share_sound: bool,
+    /// Requests to watch and control are accepted without asking.
+    pub auto_accept: bool,
+    /// Restarts of the device that `auto_accept` still survives.
+    pub auto_accept_restarts: u8,
     pub pairing_code: Option<String>,
     pub pairing_seconds: u64,
     pub prompt: Option<Prompt>,
@@ -110,6 +122,7 @@ struct Pending {
     number: String,
     /// Typed by the other person, cleaned. Empty: the usual sentence.
     message: String,
+    sound: bool,
     until: Instant,
     answer: Option<oneshot::Sender<bool>>,
 }
@@ -120,6 +133,8 @@ struct Session {
     peer: String,
     control: bool,
     paused: bool,
+    /// Where sound goes, if the viewer can play it.
+    audio: Option<mpsc::Sender<Vec<u8>>>,
     rate: Rate,
     /// Usable on both ends, smallest pictures first.
     codecs: Vec<Codec>,
@@ -142,6 +157,11 @@ struct State {
     next_id: u64,
     endpoint: Option<Endpoint>,
     encoders: Vec<Codec>,
+    /// Which start of the system this is.
+    boot: String,
+    /// Until then the person at the device has it to themselves.
+    local_until: Option<Instant>,
+    can_control: bool,
 }
 
 pub struct Host {
@@ -150,6 +170,8 @@ pub struct Host {
     online: bool,
     rt: tokio::runtime::Handle,
     state: Mutex<State>,
+    /// The session it belongs to. Separate, so that encoding holds nothing up.
+    sound: Mutex<Option<(u64, sound::Encoder)>>,
     cv: Condvar,
     version: watch::Sender<u64>,
     run: watch::Sender<u64>,
@@ -158,15 +180,18 @@ pub struct Host {
 type S<'a> = MutexGuard<'a, State>;
 
 impl Host {
-    /// Starts switched off. `online` false limits it to local addresses (tests).
-    pub fn new(rt: tokio::runtime::Handle, dir: &Path, name: &str, android: bool, online: bool) -> Result<Arc<Self>> {
+    /// Starts switched off. `online` false limits it to local addresses (tests). `boot` is any text that
+    /// stays the same until the system restarts, or empty if unknown; accepting automatically depends on it.
+    pub fn new(rt: tokio::runtime::Handle, dir: &Path, name: &str, android: bool, online: bool, boot: &str) -> Result<Arc<Self>> {
+        let mut store = Store::open(dir)?;
+        let message = store.count_restart(boot).err().map(|e| format!("Could not save: {e}")).unwrap_or_default();
         Ok(Arc::new(Self {
             name: clean_name(name),
             android,
             online,
             rt,
             state: Mutex::new(State {
-                store: Store::open(dir)?,
+                store,
                 enabled: false,
                 online: false,
                 pairing: None,
@@ -174,11 +199,15 @@ impl Host {
                 session: None,
                 input: VecDeque::new(),
                 refused: HashMap::new(),
-                message: String::new(),
+                message,
                 next_id: 1,
                 endpoint: None,
                 encoders: vec![],
+                boot: boot.into(),
+                local_until: None,
+                can_control: true,
             }),
+            sound: Mutex::new(None),
             cv: Condvar::new(),
             version: watch::channel(0).0,
             run: watch::channel(0).0,
@@ -205,18 +234,21 @@ impl Host {
             online: s.online,
             allow_control: s.store.allow_control(),
             autostart: s.store.autostart(),
+            share_sound: s.store.sound(),
+            auto_accept: s.store.auto_accept().is_some(),
+            auto_accept_restarts: s.store.auto_accept().unwrap_or(0),
             pairing_code: s.pairing.as_ref().filter(|p| left(p.1) > 0).map(|p| p.0.encode()),
             pairing_seconds: s.pairing.as_ref().map_or(0, |p| left(p.1)),
             prompt: s.prompt.as_ref().map(|p| Prompt {
                 id: p.id,
                 ask: p.ask,
                 peer: p.peer.clone(),
-                title: p.ask.title().into(),
-                text: p.ask.text(&p.peer, &p.number, &p.message),
+                title: p.ask.title(p.sound).into(),
+                text: p.ask.text(&p.peer, &p.number, &p.message, p.sound),
                 yes: p.ask.yes().into(),
                 seconds_left: left(p.until),
             }),
-            live: s.session.as_ref().map(|x| Live { id: x.id, peer: x.peer.clone(), control: x.control, paused: x.paused }),
+            live: s.session.as_ref().map(|x| Live { id: x.id, peer: x.peer.clone(), control: x.control, paused: x.paused, sound: x.audio.is_some() && s.store.sound() }),
             devices: s.store.devices().to_vec(),
             message: s.message.clone(),
         }
@@ -260,8 +292,12 @@ impl Host {
     }
 
     /// Ends the current session but keeps listening.
+    /// It also stops accepting automatically, or the other side would be back a moment later.
     pub fn stop(&self) {
         let mut s = self.lock();
+        if s.session.is_some() {
+            Self::ask_again(&mut s);
+        }
         Self::end(&mut s, "You stopped sharing");
         s.prompt = None;
         drop(s);
@@ -287,7 +323,17 @@ impl Host {
         self.changed();
     }
 
+    /// The person at the device takes control back. From then on, they are asked again.
     pub fn revoke_control(&self) {
+        let mut s = self.lock();
+        if s.session.as_ref().is_some_and(|x| x.control) {
+            Self::ask_again(&mut s);
+        }
+        drop(s);
+        self.end_control();
+    }
+
+    fn end_control(&self) {
         let mut s = self.lock();
         if let Some(x) = &mut s.session {
             x.control = false;
@@ -307,6 +353,41 @@ impl Host {
         }
         drop(s);
         if on { self.changed() } else { self.revoke_control() }
+    }
+
+    fn ask_again(s: &mut State) {
+        if s.store.auto_accept().is_some() && let Err(e) = s.store.set_auto_accept(None) {
+            s.message = format!("Could not save: {e}");
+        }
+    }
+
+    /// Accepts requests to watch and control without asking. Pairing always asks. As a safety measure it
+    /// survives a single restart of the device and is off after the next one.
+    pub fn set_auto_accept(&self, on: bool) {
+        let mut s = self.lock();
+        let boot = s.boot.clone();
+        if on && boot.is_empty() {
+            s.message = "Not possible here: restarts cannot be counted".into();
+        } else if let Err(e) = s.store.set_auto_accept(on.then_some(&boot)) {
+            s.message = format!("Could not save: {e}");
+        }
+        drop(s);
+        self.changed();
+    }
+
+    /// False while the device lacks a permission it needs to be controlled. Requests are then never accepted
+    /// automatically, because the prompt says what to do about it.
+    pub fn set_can_control(&self, on: bool) {
+        self.lock().can_control = on;
+    }
+
+    pub fn set_share_sound(&self, on: bool) {
+        let mut s = self.lock();
+        if let Err(e) = s.store.set_sound(on) {
+            s.message = format!("Could not save: {e}");
+        }
+        drop(s);
+        self.changed();
     }
 
     pub fn set_autostart(&self, on: bool) {
@@ -413,6 +494,58 @@ impl Host {
         x.frames.send(f).is_ok()
     }
 
+    /// Whether sound should be captured now. Cheap enough to ask often.
+    pub fn wants_sound(&self, session: u64) -> bool {
+        let s = self.lock();
+        s.store.sound() && s.session.as_ref().is_some_and(|x| x.id == session && !x.paused && x.audio.is_some())
+    }
+
+    /// Hands over captured sound: 48 kHz, 16 bit, stereo, interleaved, any amount. Never blocks on the
+    /// network. False: do not capture (any more).
+    pub fn push_sound(&self, session: u64, pcm: &[i16]) -> bool {
+        // A small share of the link; the picture needs the rest.
+        let bps = match &self.lock().session {
+            Some(x) if x.id == session => (x.rate.target().bps / 8).clamp(16_000, 96_000),
+            _ => return false,
+        };
+        if !self.wants_sound(session) {
+            return false;
+        }
+        let mut slot = self.sound.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.as_ref().is_none_or(|(id, _)| *id != session) {
+            *slot = sound::Encoder::new().ok().map(|e| (session, e));
+        }
+        let Some(pieces) = slot.as_mut().and_then(|(_, e)| e.encode(pcm, bps).ok()) else { return false };
+        drop(slot);
+        // Paused in the meantime?
+        if !self.wants_sound(session) {
+            return false;
+        }
+        if let Some(tx) = self.lock().session.as_ref().and_then(|x| x.audio.as_ref()) {
+            for p in pieces {
+                // Full: the link is behind, and old sound is worth nothing.
+                let _ = tx.try_send(p);
+            }
+        }
+        true
+    }
+
+    /// The person at the device used its own mouse or touch screen: that always wins. Remote input is
+    /// dropped for a moment, and whatever it held down is let go. Must not be called for injected input.
+    pub fn local_input(&self) {
+        let mut s = self.lock();
+        if !s.session.as_ref().is_some_and(|x| x.control) {
+            return;
+        }
+        let already = s.local_until.is_some_and(|t| t > Instant::now());
+        s.local_until = Some(Instant::now() + LOCAL);
+        if !already {
+            Self::release_input(&mut s);
+            drop(s);
+            self.cv.notify_all();
+        }
+    }
+
     /// Stops using a codec that turned out not to work. False: nothing is left to try.
     pub fn codec_failed(&self, session: u64, c: Codec) -> bool {
         let mut s = self.lock();
@@ -436,7 +569,8 @@ impl Host {
             s = self.cv.wait_timeout(s, wait).unwrap_or_else(|e| e.into_inner()).0;
         }
         while let Some(e) = s.input.pop_front() {
-            if e == InputEvent::ReleaseAll || s.session.as_ref().is_some_and(|x| x.control && !x.paused) {
+            let local = s.local_until.is_some_and(|t| t > Instant::now());
+            if e == InputEvent::ReleaseAll || !local && s.session.as_ref().is_some_and(|x| x.control && !x.paused) {
                 return Some(e);
             }
         }
@@ -532,7 +666,7 @@ impl Host {
                 self.changed();
                 let proof = code.prove(tls, true)?;
                 write_msg(tls, &Msg::PairProof { proof }).await?;
-                if !self.ask(Ask::Pair, &key, &name, &secure::compare_number(tls)?, "", conn.closed()).await? {
+                if !self.ask(Ask::Pair, &key, &name, &secure::compare_number(tls)?, "", false, conn.closed()).await? {
                     bail!("Pairing was declined");
                 }
                 {
@@ -546,7 +680,7 @@ impl Host {
                 self.changed();
                 write_msg(tls, &Msg::Paired { name: self.name.clone() }).await
             }
-            Msg::Connect { codecs, relay, message } => {
+            Msg::Connect { codecs, relay, message, audio } => {
                 // The name saved at pairing always stays visible, so that a paired device cannot pose
                 // as another one. `clean_name` allows no brackets, so this form cannot be faked.
                 let name = match self.lock().store.find(&key) {
@@ -559,7 +693,8 @@ impl Host {
                 }
                 // Meanwhile, so that it costs no time after the answer.
                 let tunnel = relay.map(|r| AbortOnDropHandle::new(tokio::spawn(self.clone().tunnel(r, key.clone()))));
-                if !self.ask(Ask::View, &key, &name, "", &message, conn.closed()).await? {
+                let sound = audio && self.lock().store.sound();
+                if !self.ask(Ask::View, &key, &name, "", &message, sound, conn.closed()).await? {
                     bail!("The request was declined");
                 }
                 let mut old = None;
@@ -568,7 +703,7 @@ impl Host {
                     // Kept open, or the viewer might lose the message.
                     old = Some(std::mem::replace(tls, new));
                 }
-                self.session(conn, tls, key, name, codecs, run, old.is_some()).await
+                self.session(conn, tls, key, name, codecs, audio, run, old.is_some()).await
             }
             _ => bail!("Unexpected request"),
         }
@@ -586,13 +721,16 @@ impl Host {
 
     /// Shows a prompt and waits. No answer, a dropped connection or a switch turned off all mean no.
     #[allow(clippy::too_many_arguments)]
-    async fn ask(self: &Arc<Self>, ask: Ask, key: &str, peer: &str, number: &str, message: &str, gone: impl Future) -> Result<bool> {
+    async fn ask(self: &Arc<Self>, ask: Ask, key: &str, peer: &str, number: &str, message: &str, sound: bool, gone: impl Future) -> Result<bool> {
         let (tx, rx) = oneshot::channel();
         let slot = (key.to_string(), ask as u8);
         let id = {
             let mut s = self.lock();
             if !s.enabled {
                 bail!("Sharing is off");
+            }
+            if s.store.auto_accept().is_some() && (ask == Ask::View || ask == Ask::Control && s.can_control) {
+                return Ok(true);
             }
             s.refused.retain(|_, t| t.elapsed() < COOLDOWN);
             if s.refused.contains_key(&slot) {
@@ -603,7 +741,7 @@ impl Host {
             }
             let id = s.next_id;
             s.next_id += 1;
-            s.prompt = Some(Pending { id, ask, peer: peer.into(), number: number.into(), message: clean_message(message), until: Instant::now() + PROMPT_TTL, answer: Some(tx) });
+            s.prompt = Some(Pending { id, ask, peer: peer.into(), number: number.into(), message: clean_message(message), sound, until: Instant::now() + PROMPT_TTL, answer: Some(tx) });
             id
         };
         self.changed();
@@ -626,8 +764,10 @@ impl Host {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn session(self: &Arc<Self>, conn: &Connection, tls: &mut secure::Stream, key: String, peer: String, theirs: Vec<Codec>, run: u64, tunneled: bool) -> Result<()> {
+    async fn session(self: &Arc<Self>, conn: &Connection, tls: &mut secure::Stream, key: String, peer: String, theirs: Vec<Codec>, audio: bool, run: u64, tunneled: bool) -> Result<()> {
         let (tx, mut frames) = mpsc::unbounded_channel();
+        // Up to half a second.
+        let (sound_tx, mut sound) = mpsc::channel(25);
         let mut version = self.subscribe();
         let id = {
             let mut s = self.lock();
@@ -648,11 +788,11 @@ impl Host {
             codecs.dedup();
             let mut rate = Rate::new(Instant::now());
             rate.set_codec(codecs[0]);
-            s.session = Some(Session { id, key: key.clone(), peer: peer.clone(), control: false, paused: false, rate, codecs, need_key: true, want_key: true, frames: tx });
+            s.session = Some(Session { id, key: key.clone(), peer: peer.clone(), control: false, paused: false, audio: audio.then_some(sound_tx), rate, codecs, need_key: true, want_key: true, frames: tx });
             id
         };
         self.changed();
-        let r = self.session_loop(conn, tls, id, &key, &peer, &mut frames, &mut version, tunneled).await;
+        let r = self.session_loop(conn, tls, id, &key, &peer, &mut frames, &mut sound, &mut version, tunneled).await;
         {
             let mut s = self.lock();
             if s.session.as_ref().is_some_and(|x| x.id == id) {
@@ -666,7 +806,7 @@ impl Host {
     #[allow(clippy::too_many_arguments)]
     async fn session_loop(
         self: &Arc<Self>, conn: &Connection, tls: &mut secure::Stream, id: u64, key: &str, peer: &str,
-        frames: &mut mpsc::UnboundedReceiver<Frame>, version: &mut watch::Receiver<u64>, tunneled: bool,
+        frames: &mut mpsc::UnboundedReceiver<Frame>, sound: &mut mpsc::Receiver<Vec<u8>>, version: &mut watch::Receiver<u64>, tunneled: bool,
     ) -> Result<()> {
         write_msg(tls, &Msg::Accepted { name: self.name.clone(), android: self.android }).await?;
         let (mut r, mut w) = tokio::io::split(tls);
@@ -696,6 +836,12 @@ impl Host {
                     biased;
                     _ = version.changed() => {}
                     _ = denied.recv() => timed(write_msg(&mut w, &Msg::ControlDenied)).await?,
+                    Some(a) = sound.recv() => {
+                        let ok = { let s = self.lock(); s.store.sound() && s.session.as_ref().is_some_and(|x| x.id == id && !x.paused) };
+                        if ok {
+                            timed(write_audio(&mut w, &a)).await?;
+                        }
+                    }
                     Some(f) = frames.recv() => {
                         // A frame queued just before a pause must not slip out after it.
                         let ok = self.lock().session.as_ref().is_some_and(|x| x.id == id && !x.paused);
@@ -747,7 +893,7 @@ impl Host {
             }
             Msg::ReleaseControl => {
                 drop(s);
-                self.revoke_control();
+                self.end_control();
             }
             Msg::RequestControl { message } if !x.control => {
                 if !allow {
@@ -764,7 +910,7 @@ impl Host {
                             None => std::future::pending().await,
                         }
                     };
-                    if h.ask(Ask::Control, &key, &peer, "", &message, gone).await.unwrap_or(false) {
+                    if h.ask(Ask::Control, &key, &peer, "", &message, false, gone).await.unwrap_or(false) {
                         let mut s = h.lock();
                         let allow = s.store.allow_control();
                         if let Some(x) = s.session.as_mut().filter(|x| x.id == id && allow) {

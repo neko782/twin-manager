@@ -2,12 +2,10 @@ package app.twinmanager
 
 import android.content.Context
 import android.graphics.SurfaceTexture
-import android.hardware.display.DisplayManager
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
-import android.media.projection.MediaProjection
 import android.opengl.EGL14
 import android.opengl.EGLConfig
 import android.opengl.EGLExt
@@ -16,7 +14,6 @@ import android.opengl.GLES20
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
-import android.os.Looper
 import android.util.Log
 import android.view.Surface
 import android.view.WindowManager
@@ -40,19 +37,15 @@ object Codecs {
  * Screen -> GPU texture -> encoder. The texture only ever holds the newest picture, and it is only
  * encoded when the link is ready for it. So a slow link means fewer pictures, never older ones.
  */
-class Capture(private val context: Context, private val projection: MediaProjection, val session: Long) {
+class Capture(private val context: Context, private val screen: Screen, val session: Long) {
     @Volatile private var running = true
     private val lock = Object()
     private var fresh = false
 
+    private val sound = Sound(context, screen.projection, session)
+
     fun start() {
-        // Also called when the user stops sharing from Android's own status bar chip.
-        projection.registerCallback(object : MediaProjection.Callback() {
-            override fun onStop() {
-                if (running) Core.run("fail", "Sharing was stopped")
-                running = false
-            }
-        }, Handler(Looper.getMainLooper()))
+        sound.start()
         thread(name = "capture") {
             try {
                 run()
@@ -60,15 +53,17 @@ class Capture(private val context: Context, private val projection: MediaProject
                 Log.w("TwinManager", "capture", e)
                 if (running) Core.run("fail", "Screen capture failed: ${e.message}")
             } finally {
-                running = false
-                projection.stop()
+                stop()
             }
         }
     }
 
-    fun stop() { running = false }
+    fun stop() {
+        running = false
+        sound.stop()
+    }
 
-    private fun screen(): Pair<Int, Int> {
+    private fun size(): Pair<Int, Int> {
         val b = context.getSystemService(WindowManager::class.java).maximumWindowMetrics.bounds
         val k = minOf(1f, 1600f / maxOf(b.width(), b.height()))
         return (b.width() * k).toInt() / 16 * 16 to (b.height() * k).toInt() / 16 * 16
@@ -154,18 +149,16 @@ class Capture(private val context: Context, private val projection: MediaProject
         val texture = SurfaceTexture(gl.texture)
         texture.setOnFrameAvailableListener({ synchronized(lock) { fresh = true; lock.notify() } }, Handler(events.looper))
         val input = Surface(texture)
-        var size = screen()
+        var size = size()
         texture.setDefaultBufferSize(size.first, size.second)
         val dpi = context.resources.configuration.densityDpi
-        val display = projection.createVirtualDisplay(
-            "Twin Manager", size.first, size.second, dpi, DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, input, null, null,
-        ) ?: error("no display")
         var encoder: Encoder? = null
         var drawn = 0L
         var again = 0
         var force = false
         var seen = false
         try {
+            screen.show(input, size.first, size.second, dpi)
             while (running) {
                 val e = encoder
                 val busy = e != null && e.inside > 0
@@ -175,10 +168,10 @@ class Capture(private val context: Context, private val projection: MediaProject
                     Thread.sleep(50)
                     continue
                 }
-                if (screen() != size) {
-                    size = screen()
+                if (size() != size) {
+                    size = size()
                     texture.setDefaultBufferSize(size.first, size.second)
-                    display.resize(size.first, size.second, dpi)
+                    screen.resize(size.first, size.second, dpi)
                 }
                 val now = System.nanoTime()
                 val w = maxOf(size.first * plan.percent / 100 / 16 * 16, 160)
@@ -235,7 +228,7 @@ class Capture(private val context: Context, private val projection: MediaProject
         } finally {
             gl.target(null)
             encoder?.release()
-            display.release()
+            screen.hide(input)
             input.release()
             texture.release()
             events.quitSafely()

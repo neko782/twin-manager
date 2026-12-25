@@ -6,7 +6,6 @@ import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.net.Uri
 import android.os.Bundle
 import android.os.PersistableBundle
 import android.provider.Settings
@@ -28,11 +27,15 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.core.content.edit
+import androidx.core.net.toUri
 
 /** Whether any window of this app is showing. Remote input is ignored then. */
 object Ours {
     @Volatile var shown = 0
-    val visible get() = shown > 0
+    /** Android's own question about the screen is open. */
+    @Volatile var asking = false
+    val visible get() = shown > 0 || asking
 }
 
 @Composable
@@ -50,16 +53,56 @@ class MainActivity : ComponentActivity() {
     private var turnOn = false
     private val canPopUp get() = controlReady || overlays
 
-    private val notify = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
-        canNotify = it
-        ShareService.on(this)
+    /** Android's permission for the sound of other apps. */
+    private var canHear by mutableStateOf(true)
+    /** Android does not show its question any more, only its settings help. */
+    private var soundBlocked by mutableStateOf(false)
+    private var explainSound by mutableStateOf(false)
+    /** Sharing starts once the questions are answered. */
+    private var turningOn = false
+    private val prefs by lazy { getSharedPreferences("app", MODE_PRIVATE) }
+
+    private val permissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { r ->
+        look()
+        soundBlocked = r[Manifest.permission.RECORD_AUDIO] == false && !shouldShowRequestPermissionRationale(Manifest.permission.RECORD_AUDIO)
+        finishTurningOn()
     }
-    override fun onCreate(b: Bundle?) {
-        super.onCreate(b)
-        turnOn = b == null || !started
+    /** Asks for what is missing in one go. Whatever the answers are, sharing works. */
+    private fun request(sound: Boolean) {
+        val missing = buildList {
+            if (!canNotify) add(Manifest.permission.POST_NOTIFICATIONS)
+            if (sound && !canHear) add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (missing.isEmpty()) finishTurningOn() else permissions.launch(missing.toTypedArray())
+    }
+    private fun finishTurningOn() {
+        if (turningOn) ShareService.on(this)
+        turningOn = false
+    }
+    private fun soundExplained(yes: Boolean) {
+        explainSound = false
+        prefs.edit { putBoolean("sound_explained", true) }
+        request(yes)
+    }
+    private fun look() {
+        canNotify = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        canHear = Sound.allowed(this)
+        if (canHear) soundBlocked = false
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        turnOn = savedInstanceState == null || !started
         started = true
+        explainSound = savedInstanceState?.getBoolean("explain_sound") ?: false
+        turningOn = savedInstanceState?.getBoolean("turning_on") ?: false
         enableEdgeToEdge()
         setContent { Theme { Surface(Modifier.fillMaxSize()) { Screen() } } }
+    }
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean("explain_sound", explainSound)
+        outState.putBoolean("turning_on", turningOn)
     }
     override fun onStart() {
         super.onStart()
@@ -68,7 +111,7 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         overlays = Settings.canDrawOverlays(this)
-        canNotify = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        look()
         if (turnOn) {
             turnOn = false
             if (Core.error == null && !Core.now().enabled) setSharing(true)
@@ -85,9 +128,12 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun setSharing(on: Boolean) {
-        if (!on) Core.run("enabled", false)
-        else if (canNotify) ShareService.on(this)
-        else notify.launch(Manifest.permission.POST_NOTIFICATIONS)
+        if (!on) return Core.run("enabled", false)
+        turningOn = true
+        val explain = Core.now().shareSound && !canHear && !prefs.getBoolean("sound_explained", false)
+        // The question about sound comes along with the one about notifications, or while sharing already runs.
+        if (canNotify) finishTurningOn()
+        if (explain) explainSound = true else request(false)
     }
 
     private fun copy(code: String) {
@@ -110,6 +156,26 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Cannot be overlooked while it is on. */
+    @OptIn(ExperimentalLayoutApi::class)
+    @Composable
+    private fun AutoAccept(s: Status) {
+        Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(MaterialTheme.colorScheme.errorContainer)) {
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("Requests are accepted automatically", fontWeight = FontWeight.Bold)
+                Text(if (s.autoRestarts > 0) "Stays on after the next restart of the phone and turns itself off at the one after that." else "Turns itself off at the next restart of the phone.")
+                if (s.enabled && s.live == null) Text(
+                    if (ShareService.ready) "Android's permission for the screen is there, so nobody has to be at the phone. Android takes it back at times, on newer versions whenever the phone is locked."
+                    else "Android's permission for the screen is missing. The next request opens Android's question here, and somebody has to answer it. Android also takes the permission back at times, on newer versions whenever the phone is locked."
+                )
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button({ Core.run("auto_accept", false) }) { Text("Ask me again") }
+                    if (s.enabled && s.live == null && !ShareService.ready) OutlinedButton({ ShareService.current?.askAhead() }) { Text("Allow the screen now") }
+                }
+            }
+        }
+    }
+
     @OptIn(ExperimentalLayoutApi::class)
     @Composable
     private fun Screen() {
@@ -127,12 +193,15 @@ class MainActivity : ComponentActivity() {
                 when {
                     !s.enabled -> "Nobody can connect or ask to connect."
                     !s.online -> "Connecting to the internet…"
+                    s.autoAccept -> "Paired devices can see this screen."
                     else -> "Paired devices can ask to see this screen. You are asked every time."
                 }, s.enabled, ::setSharing,
             )
             if (s.enabled && !canNotify) Text("Notifications are off, so you only see requests while this app is open.", color = MaterialTheme.colorScheme.error)
 
-            s.update?.let { u ->
+            if (s.autoAccept) AutoAccept(s)
+
+            s.update?.takeIf { it.version.isNotEmpty() }?.let { u ->
                 Card(Modifier.fillMaxWidth()) {
                     Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Text("Version ${u.version} is available", fontWeight = FontWeight.Bold)
@@ -152,7 +221,7 @@ class MainActivity : ComponentActivity() {
 
             if (!canPopUp) Column {
                 Text("To let requests pop up over other apps, allow Twin Manager to display over other apps. Otherwise they arrive as notifications.")
-                TextButton({ startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) }) { Text("Open settings") }
+                TextButton({ startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, "package:$packageName".toUri())) }) { Text("Open settings") }
             }
 
             s.live?.let { l ->
@@ -163,6 +232,7 @@ class MainActivity : ComponentActivity() {
                             l.control -> "${l.peer} is controlling this phone"
                             else -> "${l.peer} is watching your screen"
                         }, fontWeight = FontWeight.Bold)
+                        if (l.sound && canHear && !l.paused) Text("Sound is shared too.")
                         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Button({ Core.run("stop") }) { Text("Stop sharing") }
                             OutlinedButton({ Core.run("paused", !l.paused) }) { Text(if (l.paused) "Resume" else "Pause") }
@@ -178,6 +248,22 @@ class MainActivity : ComponentActivity() {
                 Text("Control also needs “Twin Manager control” under Accessibility in Android's settings. Without it, others can only watch.")
                 TextButton({ startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }) { Text("Open settings") }
             }
+            Toggle("Share sound", "Let the other person hear what apps play. Never the microphone or calls, and some apps do not allow it.", s.shareSound) {
+                Core.run("share_sound", it)
+                if (it && !canHear) explainSound = true
+            }
+            if (s.shareSound && !canHear) Column {
+                Text("Android's permission is missing, so only the picture is shared.")
+                TextButton({
+                    if (soundBlocked) startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, "package:$packageName".toUri())) else explainSound = true
+                }) { Text(if (soundBlocked) "Open settings" else "Allow") }
+            }
+            Toggle(
+                "Accept requests automatically",
+                "Paired devices can watch and control without asking. Pairing still asks. It stays on through one restart of the phone, then turns itself off. " +
+                    "Stopping a session or taking back control also turns it off.",
+                s.autoAccept,
+            ) { Core.run("auto_accept", it) }
             Toggle("Start with the phone", "Turn sharing on after a restart, once the phone is unlocked.", s.autostart) { Core.run("autostart", it) }
             HorizontalDivider()
 
@@ -208,8 +294,29 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+            HorizontalDivider()
+
+            Column {
+                Text("Version ${Core.version}", style = MaterialTheme.typography.titleMedium)
+                val u = s.update
+                when (u?.state) {
+                    "checking" -> Text("Looking for a new version…")
+                    "up_to_date" -> Text("This is the newest version.")
+                    "check_failed" -> Text(u.error, color = MaterialTheme.colorScheme.error)
+                    null -> {}
+                    else -> Text("Version ${u.version} is available, see above.")
+                }
+                TextButton({ Core.run("check_update") }, enabled = u?.state !in setOf("checking", "downloading", "ready")) { Text("Check for updates") }
+            }
         }
 
+        if (explainSound) AlertDialog(
+            onDismissRequest = { soundExplained(false) },
+            title = { Text("Share sound too?") },
+            text = { Text("Android calls the permission for this “record audio”. Twin Manager only takes the sound that apps play and never uses the microphone.") },
+            confirmButton = { TextButton({ soundExplained(true) }) { Text("Continue") } },
+            dismissButton = { TextButton({ Core.run("share_sound", false); soundExplained(false) }) { Text("Without sound") } },
+        )
         removing?.let { d ->
             AlertDialog(
                 onDismissRequest = { removing = null },

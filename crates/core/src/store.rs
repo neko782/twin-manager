@@ -13,6 +13,15 @@ pub struct Device {
     pub name: String,
 }
 
+/// Requests are accepted without asking, until the device was restarted twice.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoAccept {
+    /// Which start of the system it was last seen in.
+    boot: String,
+    /// Restarts it still survives.
+    restarts: u8,
+}
+
 fn yes() -> bool {
     true
 }
@@ -28,6 +37,11 @@ struct Data {
     /// Hosts: open the app when the computer or phone starts.
     #[serde(default = "yes")]
     autostart: bool,
+    /// Hosts: send sound along with the picture.
+    #[serde(default = "yes")]
+    sound: bool,
+    #[serde(default)]
+    auto_accept: Option<AutoAccept>,
     /// Viewers: move sessions through Cloudflare.
     #[serde(default)]
     cloudflare: bool,
@@ -66,6 +80,8 @@ impl Store {
                 devices: vec![],
                 allow_control: true,
                 autostart: true,
+                sound: true,
+                auto_accept: None,
                 cloudflare: false,
                 alias: String::new(),
             },
@@ -110,6 +126,37 @@ impl Store {
     pub fn remove(&mut self, key: &str) -> Result<()> {
         self.data.devices.retain(|x| x.key != key);
         self.save()
+    }
+    pub fn sound(&self) -> bool {
+        self.data.sound
+    }
+    pub fn set_sound(&mut self, on: bool) -> Result<()> {
+        self.data.sound = on;
+        self.save()
+    }
+    /// How many restarts accepting automatically still survives; None: it is off.
+    pub fn auto_accept(&self) -> Option<u8> {
+        self.data.auto_accept.as_ref().map(|a| a.restarts)
+    }
+    /// `boot` differs after every restart of the system. Survives one of them.
+    pub fn set_auto_accept(&mut self, boot: Option<&str>) -> Result<()> {
+        self.data.auto_accept = boot.map(|b| AutoAccept { boot: b.into(), restarts: 1 });
+        self.save()
+    }
+    /// Has to be called at every start of the app: counts restarts and switches it off after the second.
+    pub fn count_restart(&mut self, boot: &str) -> Result<()> {
+        let Some(a) = &self.data.auto_accept else { return Ok(()) };
+        if a.boot == boot && !boot.is_empty() {
+            return Ok(());
+        }
+        let left = a.restarts.checked_sub(1).filter(|_| !boot.is_empty());
+        self.data.auto_accept = left.map(|restarts| AutoAccept { boot: boot.into(), restarts });
+        let saved = self.save();
+        if saved.is_err() {
+            // It could not be counted, so it must not go on.
+            self.data.auto_accept = None;
+        }
+        saved
     }
     pub fn alias(&self) -> &str {
         &self.data.alias

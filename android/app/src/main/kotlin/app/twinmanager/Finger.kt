@@ -32,9 +32,12 @@ class Finger(private val service: AccessibilityService) {
     private var busy = false
     /** The remote mouse button is down. */
     private var pressed = false
-    /** Until then the person at the phone has the screen to themselves. */
+    /** The core holds remote input back after a real touch. This covers what it had handed out just before. */
     private var quietUntil = 0L
     private val quiet get() = SystemClock.uptimeMillis() < quietUntil
+
+    /** From sending to Android's answer, for the last few pieces that put the finger down. */
+    private val downs = ArrayDeque<LongArray>()
 
     private val handler = Handler(Looper.getMainLooper())
     private val slop = ViewConfiguration.get(service).scaledTouchSlop
@@ -106,13 +109,23 @@ class Finger(private val service: AccessibilityService) {
         next()
     }
 
+    /** Whether a touch that began at [t] came from here. Real touches meanwhile cancel ours, so they are noticed anyway. */
+    fun sent(t: Long) = downs.any { t in it[0]..it[1] }
+
+    /** Somebody touched the real screen. That always wins, even against a viewer who keeps pressing. */
+    fun local() {
+        quietUntil = SystemClock.uptimeMillis() + 200
+        Core.run("local_input")
+        release()
+    }
+
     private fun next() {
         while (!busy) {
             val s = steps.removeFirstOrNull() ?: return
             when (s) {
                 // Never touch this app, also if it came to the front just now.
-                is Down -> if (!Ours.visible) send(StrokeDescription(line(s.p, listOf(s.p)), 0, 10, true), s.p, false)
-                is LongPress -> if (!Ours.visible) send(StrokeDescription(line(s.p, listOf(s.p)), 0, 700), s.p, true)
+                is Down -> if (!Ours.visible) send(StrokeDescription(line(s.p, listOf(s.p)), 0, 10, true), s.p, false, true)
+                is LongPress -> if (!Ours.visible) send(StrokeDescription(line(s.p, listOf(s.p)), 0, 700), s.p, true, true)
                 is Move, is Up -> {
                     val held = stroke ?: continue // the touch was cancelled, wait for a new one
                     // Everything that came in meanwhile becomes one piece, a little faster than real time to catch up.
@@ -143,25 +156,34 @@ class Finger(private val service: AccessibilityService) {
         to.forEach { lineTo(it.x, it.y) }
     }
 
-    private fun send(s: StrokeDescription, end: PointF, lift: Boolean) {
+    private fun send(s: StrokeDescription, end: PointF, lift: Boolean, down: Boolean = false) {
         stroke = if (lift) null else s
         at = end
         busy = true
+        val time = longArrayOf(SystemClock.uptimeMillis(), Long.MAX_VALUE)
+        if (down) {
+            downs += time
+            if (downs.size > 8) downs.removeFirst()
+        }
         val sent = service.dispatchGesture(GestureDescription.Builder().addStroke(s).build(), object : AccessibilityService.GestureResultCallback() {
             override fun onCompleted(g: GestureDescription?) {
+                time[1] = SystemClock.uptimeMillis()
                 busy = false
                 next()
             }
-            override fun onCancelled(g: GestureDescription?) = interrupted()
+            override fun onCancelled(g: GestureDescription?) {
+                time[1] = SystemClock.uptimeMillis()
+                busy = false
+                stroke = null
+                local()
+            }
         }, null)
-        if (!sent) interrupted()
-    }
-
-    /** Somebody touched the real screen. That always wins, even against a viewer who keeps pressing. */
-    private fun interrupted() {
-        busy = false
-        stroke = null
-        quietUntil = SystemClock.uptimeMillis() + 1500
-        release()
+        if (!sent) {
+            // Android did not take it; nobody touched anything.
+            downs -= time
+            busy = false
+            stroke = null
+            release()
+        }
     }
 }

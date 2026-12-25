@@ -35,7 +35,7 @@ pub async fn main() {
     let codecs = decode::hardware();
     println!("hardware: {codecs:?}");
     let slow = || a.get(4).and_then(|c| std::fs::read_to_string(format!("{c}.kbps")).ok()).and_then(|s| s.trim().parse::<f64>().ok());
-    let watch = v.watch(&d, codecs, String::new(), None, rx, |e| match e {
+    let watch = v.watch(&d, codecs, true, String::new(), None, rx, |e| match e {
         Event::Video(f) => {
             let mut g = dec.lock().unwrap();
             g.1 += 1;

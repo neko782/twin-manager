@@ -6,6 +6,8 @@ use std::path::PathBuf;
 #[cfg(not(windows))]
 mod decode;
 #[cfg(not(windows))]
+mod sound;
+#[cfg(not(windows))]
 mod viewer;
 mod update;
 #[cfg(windows)]
@@ -71,7 +73,7 @@ fn main() -> eframe::Result {
     update::clean_up();
     let rt = tokio::runtime::Runtime::new().expect("async runtime");
     #[cfg(windows)]
-    let size = [460.0, 620.0];
+    let size = [480.0, 720.0];
     #[cfg(not(windows))]
     let size = [1100.0, 720.0];
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/icon.png")).expect("bundled icon");

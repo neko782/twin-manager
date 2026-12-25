@@ -41,6 +41,9 @@ pub enum Msg {
         /// Shown in the prompt instead of the usual sentence; older hosts ignore it.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         message: String,
+        /// The viewer can play sound. It is never sent otherwise: older viewers would not understand it.
+        #[serde(default)]
+        audio: bool,
     },
     /// The viewer could not decode this after all.
     CodecFailed { codec: Codec },
@@ -95,6 +98,8 @@ pub struct Frame {
 pub enum Packet {
     Msg(Msg),
     Video(Frame),
+    /// See [`crate::sound`].
+    Audio(Vec<u8>),
 }
 
 pub async fn write_msg<W: AsyncWrite + Unpin>(w: &mut W, m: &Msg) -> Result<()> {
@@ -118,6 +123,14 @@ pub async fn write_frame<W: AsyncWrite + Unpin>(w: &mut W, f: &Frame) -> Result<
     Ok(())
 }
 
+pub async fn write_audio<W: AsyncWrite + Unpin>(w: &mut W, d: &[u8]) -> Result<()> {
+    w.write_u32(d.len() as u32 + 1).await?;
+    w.write_u8(2).await?;
+    w.write_all(d).await?;
+    w.flush().await?;
+    Ok(())
+}
+
 pub async fn read<R: AsyncRead + Unpin>(r: &mut R, limit: usize) -> Result<Packet> {
     let len = r.read_u32().await? as usize;
     if len == 0 || len > limit {
@@ -134,6 +147,7 @@ pub async fn read<R: AsyncRead + Unpin>(r: &mut R, limit: usize) -> Result<Packe
             height: u16::from_be_bytes([buf[5], buf[6]]),
             data: buf.split_off(7),
         })),
+        2 => Ok(Packet::Audio(buf.split_off(1))),
         _ => bail!("invalid message"),
     }
 }
@@ -141,6 +155,6 @@ pub async fn read<R: AsyncRead + Unpin>(r: &mut R, limit: usize) -> Result<Packe
 pub async fn read_msg<R: AsyncRead + Unpin>(r: &mut R) -> Result<Msg> {
     match read(r, HOST_LIMIT).await? {
         Packet::Msg(m) => Ok(m),
-        Packet::Video(_) => bail!("unexpected video"),
+        _ => bail!("unexpected data"),
     }
 }

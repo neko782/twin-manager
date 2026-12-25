@@ -3,7 +3,7 @@ use crate::{AMBER, TEAL};
 use anyhow::{Context, Result, ensure};
 use eframe::egui::{self, RichText};
 use std::{path::{Path, PathBuf}, process::Command, sync::{Arc, OnceLock}};
-use twin_core::update::{RELEASES, State, Updater};
+use twin_core::update::{CURRENT, FILE, RELEASES, State, Updater};
 
 pub struct Updates(Arc<Updater>);
 
@@ -44,13 +44,38 @@ pub fn clean_up() {
 impl Updates {
     pub fn new(rt: &tokio::runtime::Handle, ctx: &egui::Context) -> Self {
         let ctx = ctx.clone();
-        Self(Updater::new(rt.clone(), &crate::data_dir(), move || ctx.request_repaint()))
+        Self(Updater::new(rt.clone(), &crate::data_dir(), FILE, move || ctx.request_repaint()))
+    }
+
+    /// The version, a button to look for a newer one, and what came of it.
+    pub fn check_button(&self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("Version {CURRENT}")).weak());
+            let state = self.0.state();
+            if state == State::Checking {
+                ui.spinner();
+                ui.label("Looking for updates…");
+                return;
+            }
+            // Otherwise the box about the new version says it all.
+            if !matches!(state, State::None | State::UpToDate | State::CheckFailed { .. }) {
+                return;
+            }
+            if ui.button("Check for updates").clicked() {
+                self.0.check_now();
+            }
+            match state {
+                State::UpToDate => { ui.label(RichText::new("This is the newest version.").color(TEAL)); }
+                State::CheckFailed { error } => { ui.label(RichText::new(error).color(AMBER)); }
+                _ => {}
+            }
+        });
     }
 
     /// `busy`: now is a bad moment to restart. `before` runs right before restarting.
     pub fn show(&self, ui: &mut egui::Ui, busy: bool, before: impl FnOnce()) {
         let (version, text, button) = match self.0.state() {
-            State::None => return,
+            State::None | State::Checking | State::UpToDate | State::CheckFailed { .. } => return,
             State::Available { version, notes } => (version, RichText::new(notes), Some("Update and restart")),
             State::Downloading { version, percent } => (version, RichText::new(format!("Downloading… {percent}%")), None),
             State::Failed { version, error } => (version, RichText::new(error).color(AMBER), Some("Try again")),
