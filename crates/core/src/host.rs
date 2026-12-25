@@ -1,6 +1,6 @@
 //! The device being shared. Every permission check happens here, against local state, so the
 //! switches take effect immediately whatever the network or the viewer is doing.
-use crate::{clean_name, proto::*, rate::Rate, secure::{self, PairCode}, store::{Device, Store}, tunnel::{self, Relay}};
+use crate::{clean_message, clean_name, proto::*, rate::Rate, secure::{self, PairCode}, store::{Device, Store}, tunnel::{self, Relay}};
 use anyhow::{Result, bail, ensure};
 use iroh::{Endpoint, EndpointAddr, endpoint::{Connection, ConnectionError}};
 use serde::Serialize;
@@ -34,8 +34,10 @@ impl Ask {
             Ask::Control => "Allow control?",
         }
     }
-    pub fn text(self, peer: &str, number: &str) -> String {
+    /// `message` is what the other person typed. The title and buttons always say what is really asked.
+    pub fn text(self, peer: &str, number: &str, message: &str) -> String {
         match self {
+            Ask::View | Ask::Control if !message.is_empty() => format!("\"{peer}\" says: {message}"),
             Ask::Pair => format!("\"{peer}\" used your pairing code. Only pair if its screen shows this same number:\n\n{number}"),
             Ask::View => format!("\"{peer}\" wants to see everything on your screen. You can pause or stop at any time."),
             Ask::Control => format!("\"{peer}\" wants to use this device: tap, click and type. You can take control back at any time."),
@@ -90,6 +92,8 @@ pub struct Status {
     pub enabled: bool,
     pub online: bool,
     pub allow_control: bool,
+    /// Whether the app opens with the system. Acting on it is up to the app.
+    pub autostart: bool,
     pub pairing_code: Option<String>,
     pub pairing_seconds: u64,
     pub prompt: Option<Prompt>,
@@ -104,6 +108,8 @@ struct Pending {
     peer: String,
     /// To compare while pairing.
     number: String,
+    /// Typed by the other person, cleaned. Empty: the usual sentence.
+    message: String,
     until: Instant,
     answer: Option<oneshot::Sender<bool>>,
 }
@@ -198,6 +204,7 @@ impl Host {
             enabled: s.enabled,
             online: s.online,
             allow_control: s.store.allow_control(),
+            autostart: s.store.autostart(),
             pairing_code: s.pairing.as_ref().filter(|p| left(p.1) > 0).map(|p| p.0.encode()),
             pairing_seconds: s.pairing.as_ref().map_or(0, |p| left(p.1)),
             prompt: s.prompt.as_ref().map(|p| Prompt {
@@ -205,7 +212,7 @@ impl Host {
                 ask: p.ask,
                 peer: p.peer.clone(),
                 title: p.ask.title().into(),
-                text: p.ask.text(&p.peer, &p.number),
+                text: p.ask.text(&p.peer, &p.number, &p.message),
                 yes: p.ask.yes().into(),
                 seconds_left: left(p.until),
             }),
@@ -300,6 +307,15 @@ impl Host {
         }
         drop(s);
         if on { self.changed() } else { self.revoke_control() }
+    }
+
+    pub fn set_autostart(&self, on: bool) {
+        let mut s = self.lock();
+        if let Err(e) = s.store.set_autostart(on) {
+            s.message = format!("Could not save: {e}");
+        }
+        drop(s);
+        self.changed();
     }
 
     pub fn answer(&self, prompt: u64, yes: bool) {
@@ -516,7 +532,7 @@ impl Host {
                 self.changed();
                 let proof = code.prove(tls, true)?;
                 write_msg(tls, &Msg::PairProof { proof }).await?;
-                if !self.ask(Ask::Pair, &key, &name, &secure::compare_number(tls)?, conn.closed()).await? {
+                if !self.ask(Ask::Pair, &key, &name, &secure::compare_number(tls)?, "", conn.closed()).await? {
                     bail!("Pairing was declined");
                 }
                 {
@@ -530,10 +546,12 @@ impl Host {
                 self.changed();
                 write_msg(tls, &Msg::Paired { name: self.name.clone() }).await
             }
-            Msg::Connect { codecs, relay } => {
-                // Use the name saved at pairing, not whatever is claimed now.
+            Msg::Connect { codecs, relay, message } => {
+                // The name saved at pairing always stays visible, so that a paired device cannot pose
+                // as another one. `clean_name` allows no brackets, so this form cannot be faked.
                 let name = match self.lock().store.find(&key) {
-                    Some(d) => d.name.clone(),
+                    Some(d) if d.name == name => name,
+                    Some(d) => format!("{name} ({})", d.name),
                     None => bail!("This device is not paired"),
                 };
                 if self.lock().session.is_some() {
@@ -541,7 +559,7 @@ impl Host {
                 }
                 // Meanwhile, so that it costs no time after the answer.
                 let tunnel = relay.map(|r| AbortOnDropHandle::new(tokio::spawn(self.clone().tunnel(r, key.clone()))));
-                if !self.ask(Ask::View, &key, &name, "", conn.closed()).await? {
+                if !self.ask(Ask::View, &key, &name, "", &message, conn.closed()).await? {
                     bail!("The request was declined");
                 }
                 let mut old = None;
@@ -567,7 +585,8 @@ impl Host {
     }
 
     /// Shows a prompt and waits. No answer, a dropped connection or a switch turned off all mean no.
-    async fn ask(self: &Arc<Self>, ask: Ask, key: &str, peer: &str, number: &str, gone: impl Future) -> Result<bool> {
+    #[allow(clippy::too_many_arguments)]
+    async fn ask(self: &Arc<Self>, ask: Ask, key: &str, peer: &str, number: &str, message: &str, gone: impl Future) -> Result<bool> {
         let (tx, rx) = oneshot::channel();
         let slot = (key.to_string(), ask as u8);
         let id = {
@@ -584,7 +603,7 @@ impl Host {
             }
             let id = s.next_id;
             s.next_id += 1;
-            s.prompt = Some(Pending { id, ask, peer: peer.into(), number: number.into(), until: Instant::now() + PROMPT_TTL, answer: Some(tx) });
+            s.prompt = Some(Pending { id, ask, peer: peer.into(), number: number.into(), message: clean_message(message), until: Instant::now() + PROMPT_TTL, answer: Some(tx) });
             id
         };
         self.changed();
@@ -730,7 +749,7 @@ impl Host {
                 drop(s);
                 self.revoke_control();
             }
-            Msg::RequestControl if !x.control => {
+            Msg::RequestControl { message } if !x.control => {
                 if !allow {
                     let _ = denied.try_send(());
                     return;
@@ -745,7 +764,7 @@ impl Host {
                             None => std::future::pending().await,
                         }
                     };
-                    if h.ask(Ask::Control, &key, &peer, "", gone).await.unwrap_or(false) {
+                    if h.ask(Ask::Control, &key, &peer, "", &message, gone).await.unwrap_or(false) {
                         let mut s = h.lock();
                         let allow = s.store.allow_control();
                         if let Some(x) = s.session.as_mut().filter(|x| x.id == id && allow) {

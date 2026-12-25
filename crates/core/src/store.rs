@@ -13,6 +13,10 @@ pub struct Device {
     pub name: String,
 }
 
+fn yes() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize)]
 struct Data {
     /// iroh routing key, 32 bytes hex. Only used for addressing.
@@ -21,9 +25,15 @@ struct Data {
     identity_key: String,
     devices: Vec<Device>,
     allow_control: bool,
+    /// Hosts: open the app when the computer or phone starts.
+    #[serde(default = "yes")]
+    autostart: bool,
     /// Viewers: move sessions through Cloudflare.
     #[serde(default)]
     cloudflare: bool,
+    /// Viewers: shown to others instead of the computer's name. Empty: not set.
+    #[serde(default)]
+    alias: String,
 }
 
 pub struct Store {
@@ -55,7 +65,9 @@ impl Store {
                 identity_key: HEXLOWER.encode(&crate::secure::generate_identity()?),
                 devices: vec![],
                 allow_control: true,
+                autostart: true,
                 cloudflare: false,
+                alias: String::new(),
             },
         };
         s.save()?;
@@ -99,11 +111,25 @@ impl Store {
         self.data.devices.retain(|x| x.key != key);
         self.save()
     }
+    pub fn alias(&self) -> &str {
+        &self.data.alias
+    }
+    pub fn set_alias(&mut self, name: String) -> Result<()> {
+        self.data.alias = name;
+        self.save()
+    }
     pub fn cloudflare(&self) -> bool {
         self.data.cloudflare
     }
     pub fn set_cloudflare(&mut self, on: bool) -> Result<()> {
         self.data.cloudflare = on;
+        self.save()
+    }
+    pub fn autostart(&self) -> bool {
+        self.data.autostart
+    }
+    pub fn set_autostart(&mut self, on: bool) -> Result<()> {
+        self.data.autostart = on;
         self.save()
     }
     pub fn allow_control(&self) -> bool {

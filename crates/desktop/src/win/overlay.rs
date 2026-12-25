@@ -239,6 +239,8 @@ pub fn run(host: &Arc<Host>, ready: &AtomicBool) -> Result<()> {
         }
         SetTimer(Some(hwnd), 1, 100, None);
         ready.store(true, Ordering::Relaxed);
+        // Sharing is on from the start, but only once prompts and the banner can be shown.
+        host.set_enabled(true);
         let mut m = MSG::default();
         while GetMessageW(&mut m, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&m);

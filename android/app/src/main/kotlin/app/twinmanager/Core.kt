@@ -21,6 +21,7 @@ data class Status(
     val enabled: Boolean = false,
     val online: Boolean = false,
     val allowControl: Boolean = true,
+    val autostart: Boolean = true,
     val code: String? = null,
     val codeSeconds: Long = 0,
     val prompt: Prompt? = null,
@@ -114,7 +115,7 @@ object Core {
         val j = JSONObject(nStatus() ?: return Status())
         val devices = j.getJSONArray("devices")
         return Status(
-            j.getBoolean("enabled"), j.getBoolean("online"), j.getBoolean("allow_control"),
+            j.getBoolean("enabled"), j.getBoolean("online"), j.getBoolean("allow_control"), j.getBoolean("autostart"),
             if (j.isNull("pairing_code")) null else j.getString("pairing_code"), j.getLong("pairing_seconds"),
             j.optJSONObject("prompt")?.run {
                 Prompt(getLong("id"), getString("ask"), getString("title"), getString("text"), getString("yes"), getLong("seconds_left"))

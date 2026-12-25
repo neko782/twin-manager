@@ -35,6 +35,8 @@ struct Session {
     texture: Option<egui::TextureHandle>,
     pointer: Option<(u16, u16)>,
     held: [bool; 3],
+    /// To send when asking for control.
+    message: String,
 }
 
 enum Pairing {
@@ -48,12 +50,21 @@ pub struct App {
     ctx: egui::Context,
     viewer: Arc<Viewer>,
     code: String,
+    alias: String,
+    /// To send when asking to watch.
+    message: String,
     pairing: Arc<Mutex<Pairing>>,
     session: Option<Session>,
     note: String,
     remove: Option<Device>,
     codecs: Arc<std::sync::OnceLock<Vec<Codec>>>,
     updates: crate::update::Updates,
+}
+
+/// Replaces the usual sentence in the other person's prompt.
+fn message_box(ui: &mut egui::Ui, text: &mut String, hint: &str, width: f32) {
+    ui.add(egui::TextEdit::singleline(text).char_limit(twin_core::MESSAGE_LIMIT).desired_width(width).hint_text(hint))
+        .on_hover_text("They see this instead of the usual sentence, with your device's name and what you are asking for.");
 }
 
 impl App {
@@ -74,9 +85,11 @@ impl App {
             updates: crate::update::Updates::new(&rt, &cc.egui_ctx),
             rt,
             ctx: cc.egui_ctx.clone(),
-            viewer,
             code: String::new(),
+            alias: viewer.alias(),
+            message: String::new(),
             pairing: Arc::new(Mutex::new(Pairing::Idle)),
+            viewer,
             session: None,
             note: String::new(),
             remove: None,
@@ -106,6 +119,7 @@ impl App {
         // Weak, so that dropping the session in the UI really disconnects.
         let reply = tx.downgrade();
         let codecs = self.codecs.clone();
+        let message = self.message.clone();
         self.rt.spawn(async move {
             let codecs = tokio::task::spawn_blocking(move || codecs.get_or_init(decode::hardware).clone()).await.unwrap_or_default();
             let decoder = Mutex::new(None::<Decoder>);
@@ -114,7 +128,7 @@ impl App {
                     let _ = t.try_send(m);
                 }
             };
-            v.watch(&d, codecs, None, rx, |e| {
+            v.watch(&d, codecs, message, None, rx, |e| {
                 if let Event::Video(f) = &e {
                     let mut slot = decoder.lock().unwrap();
                     let img = match decode::frame(&mut slot, f) {
@@ -164,7 +178,7 @@ impl App {
                 ctx.request_repaint();
             }).await;
         });
-        self.session = Some(Session { device, tx, shared, texture: None, pointer: None, held: [false; 3] });
+        self.session = Some(Session { device, tx, shared, texture: None, pointer: None, held: [false; 3], message: String::new() });
     }
 
     fn home(&mut self, ui: &mut egui::Ui) {
@@ -177,6 +191,9 @@ impl App {
         let devices = self.viewer.devices();
         if devices.is_empty() {
             ui.label(RichText::new("None yet. Pair one below.").weak());
+        }
+        if !devices.is_empty() {
+            message_box(ui, &mut self.message, "Your message when asking to watch (optional)", 520.0);
         }
         for d in devices {
             ui.horizontal(|ui| {
@@ -212,6 +229,13 @@ impl App {
             ui.label("They should only accept if their screen shows this same number:");
             ui.label(RichText::new(n).monospace().size(28.0).strong());
         }
+        ui.add_space(16.0);
+        ui.label(RichText::new("Your name").strong());
+        let edit = egui::TextEdit::singleline(&mut self.alias).char_limit(32).desired_width(260.0).hint_text(self.viewer.name());
+        if ui.add(edit).changed() && let Err(e) = self.viewer.set_alias(&self.alias) {
+            self.note = e.to_string();
+        }
+        ui.label(RichText::new("What others see when you ask. Devices you paired under another name show that one too, in brackets.").weak());
         ui.add_space(16.0);
         ui.label(RichText::new("Connection").strong());
         let state = self.viewer.tunnel();
@@ -323,9 +347,14 @@ impl Session {
                             self.key("F4", Modifiers::ALT, false);
                         }
                     }
-                } else if ui.add_enabled(!asked && !paused, egui::Button::new(if asked { "Waiting for an answer…" } else { "Ask for control" })).clicked() {
-                    self.shared.lock().unwrap().asked = true;
-                    self.send(Msg::RequestControl);
+                } else {
+                    if ui.add_enabled(!asked && !paused, egui::Button::new(if asked { "Waiting for an answer…" } else { "Ask for control" })).clicked() {
+                        self.shared.lock().unwrap().asked = true;
+                        self.send(Msg::RequestControl { message: self.message.clone() });
+                    }
+                    if !asked {
+                        message_box(ui, &mut self.message, "Your message (optional)", 260.0);
+                    }
                 }
                 ui.label(RichText::new(note).weak());
             });

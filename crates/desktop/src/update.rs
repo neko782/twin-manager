@@ -113,7 +113,8 @@ fn install(file: &Path, version: &str, before: impl FnOnce()) -> Result<()> {
             return Err(e).with_context(place);
         }
         before();
-        Command::new(exe).args(std::env::args_os().skip(1)).spawn().context("Updated. Please start the app again")?;
+        // Without arguments: whoever just asked for the update wants to see the window.
+        Command::new(exe).spawn().context("Updated. Please start the app again")?;
         std::process::exit(0);
     }
 }

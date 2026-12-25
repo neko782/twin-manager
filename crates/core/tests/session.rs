@@ -56,11 +56,13 @@ async fn paired(n: &str) -> (Arc<Host>, Arc<Viewer>, Device) {
 
 struct Watch { tx: Option<mpsc::Sender<Msg>>, rx: mpsc::UnboundedReceiver<Event> }
 impl Watch {
-    fn start(h: &Host, v: &Arc<Viewer>, d: &Device) -> Self {
+    fn start(h: &Host, v: &Arc<Viewer>, d: &Device) -> Self { Self::say(h, v, d, "") }
+    fn say(h: &Host, v: &Arc<Viewer>, d: &Device, message: &str) -> Self {
+        let message = message.to_string();
         let (tx, out) = mpsc::channel(64);
         let (etx, rx) = mpsc::unbounded_channel();
         let (v, d, at) = (v.clone(), d.clone(), h.address());
-        tokio::spawn(async move { v.watch(&d, vec![Codec::Hevc, Codec::Av1], at, out, |e| { let _ = etx.send(e); }).await });
+        tokio::spawn(async move { v.watch(&d, vec![Codec::Hevc, Codec::Av1], message, at, out, |e| { let _ = etx.send(e); }).await });
         Self { tx: Some(tx), rx }
     }
     async fn next(&mut self) -> Event {
@@ -101,7 +103,7 @@ async fn continue_with(h: &Host, viewer: &str, who: &[u8]) -> (Msg, bool) {
     let conn = ep.connect(h.address().unwrap(), secure::ALPN).await.unwrap();
     let mut tls = secure::dial(&conn, &store.identity_key().unwrap()).await.unwrap();
     write_msg(&mut tls, &Msg::Hello { version: VERSION, name: "x".into() }).await.unwrap();
-    write_msg(&mut tls, &Msg::Connect { codecs: vec![], relay: Some(e.relay.clone()) }).await.unwrap();
+    write_msg(&mut tls, &Msg::Connect { codecs: vec![], relay: Some(e.relay.clone()), message: String::new() }).await.unwrap();
     // Reached the end of the handshake, so it was refused because of who answered.
     let s = secure::dial_over(e.arrive().await.unwrap(), who).await;
     answer(h, Ask::View, true).await;
@@ -126,7 +128,7 @@ async fn tunnel_disconnects_and_declines() {
     let mut w = Watch::start(&h, &v, &d);
     answer(&h, Ask::View, true).await;
     assert!(matches!(w.next().await, Event::Accepted { cloudflare: true, .. }));
-    w.send(Msg::RequestControl).await;
+    w.send(Msg::RequestControl { message: String::new() }).await;
     until(&h, "prompt", |s| s.prompt.is_some()).await;
     // Switching it off only counts for later sessions.
     v.set_cloudflare(&tokio::runtime::Handle::current(), false, || {}).unwrap();
@@ -172,7 +174,7 @@ async fn full(h: Arc<Host>, v: Arc<Viewer>, d: Device, tunneled: bool) {
     w.send(Msg::Input { e: InputEvent::ReleaseAll }).await;
     assert_eq!(input(&h), None);
 
-    w.send(Msg::RequestControl).await;
+    w.send(Msg::RequestControl { message: String::new() }).await;
     answer(&h, Ask::Control, true).await;
     assert!(matches!(w.next().await, Event::Control(true)));
     w.send(click()).await;
@@ -253,7 +255,7 @@ async fn switches() {
     w.next().await;
     // Control disabled: refused without bothering anyone.
     h.set_allow_control(false);
-    w.send(Msg::RequestControl).await;
+    w.send(Msg::RequestControl { message: String::new() }).await;
     assert!(matches!(w.next().await, Event::ControlDenied));
     assert!(h.status().prompt.is_none());
     // Removing the device ends its session.
@@ -272,9 +274,67 @@ async fn viewer_leaving_cleans_up() {
     let mut w = Watch::start(&h, &v, &d);
     answer(&h, Ask::View, true).await;
     w.next().await;
-    w.send(Msg::RequestControl).await;
+    w.send(Msg::RequestControl { message: String::new() }).await;
     until(&h, "prompt", |s| s.prompt.is_some()).await;
     w.tx = None;
     let s = until(&h, "gone", |s| s.live.is_none()).await;
     assert!(s.prompt.is_none(), "stale control prompt left behind");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn typed_messages() {
+    let (h, v, d) = paired("msg").await;
+    // Cannot fake the layout, hide or reorder anything, or push the rest out of view.
+    let mut w = Watch::say(&h, &v, &d, &format!(" Can I\n\nhelp\u{202e} you?{}", "!".repeat(500)));
+    let p = until(&h, "prompt", |s| s.prompt.is_some()).await.prompt.unwrap();
+    assert_eq!(p.title, "Share your screen?");
+    let text = p.text.strip_prefix("\"Laptop\" says: ").unwrap();
+    assert!(text.starts_with("Can I help you?!") && text.chars().count() == twin_core::MESSAGE_LIMIT, "{text}");
+    h.answer(p.id, true);
+    w.next().await;
+    w.send(Msg::RequestControl { message: "Let me click it".into() }).await;
+    let p = until(&h, "prompt", |s| s.prompt.is_some()).await.prompt.unwrap();
+    assert_eq!((p.title.as_str(), p.text.as_str()), ("Allow control?", "\"Laptop\" says: Let me click it"));
+    h.answer(p.id, true);
+    assert!(matches!(w.next().await, Event::Control(true)));
+    h.revoke_control();
+    assert!(matches!(w.next().await, Event::Control(false)));
+    // Nothing visible typed: the usual sentence.
+    w.send(Msg::RequestControl { message: " \u{200b} ".into() }).await;
+    let p = until(&h, "prompt", |s| s.prompt.is_some()).await.prompt.unwrap();
+    assert!(p.text.contains("wants to use this device"), "{}", p.text);
+}
+
+#[test]
+fn messages_work_with_older_versions() {
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    #[serde(tag = "t", rename_all = "snake_case")]
+    enum Old { RequestControl }
+    let new = serde_json::to_string(&Msg::RequestControl { message: "hi".into() }).unwrap();
+    assert_eq!(serde_json::from_str::<Old>(&new).unwrap(), Old::RequestControl);
+    let old = serde_json::from_str::<Msg>(r#"{"t":"request_control"}"#).unwrap();
+    assert_eq!(old, Msg::RequestControl { message: String::new() });
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn alias() {
+    let (h, v, d) = paired("alias").await;
+    // The name from pairing stays visible, and the brackets around it cannot be imitated.
+    v.set_alias("Neko (PC)").unwrap();
+    let mut w = Watch::say(&h, &v, &d, "hi");
+    let p = until(&h, "prompt", |s| s.prompt.is_some()).await.prompt.unwrap();
+    assert_eq!(p.text, "\"Neko PC (Laptop)\" says: hi");
+    h.answer(p.id, true);
+    w.next().await;
+    assert_eq!(until(&h, "live", |s| s.live.is_some()).await.live.unwrap().peer, "Neko PC (Laptop)");
+    w.tx = None;
+    until(&h, "gone", |s| s.live.is_none()).await;
+    // Remembered; empty goes back to the computer's name.
+    let saved = |n: &str| twin_core::store::Store::open(&std::env::temp_dir().join(format!("twin-test-{}-{n}", std::process::id()))).unwrap().alias().to_string();
+    assert_eq!(saved("alias-v"), "Neko PC");
+    v.set_alias("  ").unwrap();
+    assert_eq!(saved("alias-v"), "");
+    let _w = Watch::start(&h, &v, &d);
+    let p = until(&h, "prompt", |s| s.prompt.is_some()).await.prompt.unwrap();
+    assert!(p.text.starts_with("\"Laptop\" wants"), "{}", p.text);
 }

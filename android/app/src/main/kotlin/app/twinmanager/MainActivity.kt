@@ -46,6 +46,8 @@ class MainActivity : ComponentActivity() {
     private val controlReady get() = ControlService.current != null
     private var canNotify by mutableStateOf(false)
     private var overlays by mutableStateOf(false)
+    /** Sharing is on from the start. Not after a rotation, which would undo switching it off. */
+    private var turnOn = false
     private val canPopUp get() = controlReady || overlays
 
     private val notify = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
@@ -54,6 +56,8 @@ class MainActivity : ComponentActivity() {
     }
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
+        turnOn = b == null || !started
+        started = true
         enableEdgeToEdge()
         setContent { Theme { Surface(Modifier.fillMaxSize()) { Screen() } } }
     }
@@ -65,10 +69,19 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         overlays = Settings.canDrawOverlays(this)
         canNotify = checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+        if (turnOn) {
+            turnOn = false
+            if (Core.error == null && !Core.now().enabled) setSharing(true)
+        }
     }
     override fun onStop() {
         Ours.shown--
         super.onStop()
+    }
+
+    private companion object {
+        /** Whether the app was opened before in this process. */
+        var started = false
     }
 
     private fun setSharing(on: Boolean) {
@@ -165,6 +178,7 @@ class MainActivity : ComponentActivity() {
                 Text("Control also needs “Twin Manager control” under Accessibility in Android's settings. Without it, others can only watch.")
                 TextButton({ startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }) { Text("Open settings") }
             }
+            Toggle("Start with the phone", "Turn sharing on after a restart, once the phone is unlocked.", s.autostart) { Core.run("autostart", it) }
             HorizontalDivider()
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {

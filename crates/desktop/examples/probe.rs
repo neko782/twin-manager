@@ -35,7 +35,7 @@ pub async fn main() {
     let codecs = decode::hardware();
     println!("hardware: {codecs:?}");
     let slow = || a.get(4).and_then(|c| std::fs::read_to_string(format!("{c}.kbps")).ok()).and_then(|s| s.trim().parse::<f64>().ok());
-    let watch = v.watch(&d, codecs, None, rx, |e| match e {
+    let watch = v.watch(&d, codecs, String::new(), None, rx, |e| match e {
         Event::Video(f) => {
             let mut g = dec.lock().unwrap();
             g.1 += 1;
@@ -81,7 +81,7 @@ pub async fn main() {
         }
         s(1000).await;
         save("view");
-        tx.send(Msg::RequestControl).await.unwrap();
+        tx.send(Msg::RequestControl { message: String::new() }).await.unwrap();
         while !*control.lock().unwrap() { s(50).await }
         let b = |x, y, down| Msg::Input { e: InputEvent::Button { x, y, button: 0, down } };
         for m in [b(32768, 45000, true), b(32768, 45000, false)] { tx.send(m).await.unwrap() }

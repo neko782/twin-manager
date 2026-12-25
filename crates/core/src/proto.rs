@@ -38,13 +38,19 @@ pub enum Msg {
         codecs: Vec<Codec>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         relay: Option<Relay>,
+        /// Shown in the prompt instead of the usual sentence; older hosts ignore it.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        message: String,
     },
     /// The viewer could not decode this after all.
     CodecFailed { codec: Codec },
     /// One video frame was consumed; lets the host send another.
     Ack,
     Keyframe,
-    RequestControl,
+    RequestControl {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        message: String,
+    },
     ReleaseControl,
     Input { e: InputEvent },
     // both ways, only through a tunnel: keeps it open and notices when it is dead

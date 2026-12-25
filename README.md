@@ -15,7 +15,7 @@ Download it from the [releases](https://github.com/neko782/twin-manager/releases
 
 ## Use
 
-1. On the PC or phone: open Twin Manager, switch **Sharing** on, tap **Create pairing code**, and send the code.
+1. On the PC or phone: open Twin Manager (**Sharing** is on from the start), tap **Create pairing code**, and send the code.
 2. On Linux: paste the code, press **Pair**. Both screens show the same number; the other person compares it and confirms.
 3. From then on: **Ask to watch** on Linux, and the other person accepts. **Ask for control** is a separate question.
 
@@ -36,11 +36,17 @@ folder you can write to.
 
 ## Prompts and switches
 
-- Sharing is off when the app starts, and nothing starts by itself with the system.
+- Sharing switches on when the app is opened, so paired devices can ask.
+- The app starts with the system: minimized at sign-in on Windows, and as a notification once the phone is unlocked
+  after a restart on Android (only if notifications are allowed). Both have a switch for it in the app.
 - Pairing, watching and control are each asked for on the shared device, above whatever is open. The button to decline
   counts down from 45 seconds and then declines by itself. After that, the same device cannot ask again for 30 seconds.
 - On Android, prompts open above other apps once the accessibility service or *Display over other apps* is on.
   Otherwise they arrive as a notification.
+- On Linux, you can type your own message for a request. It replaces the usual sentence in the prompt; the heading, the
+  buttons and your device's name stay, so it is always clear what is asked.
+- **Your name** on Linux sets the name others see instead of the computer's. A device that was paired under another name
+  shows both, as in *Neko (laptop)*, so nobody can pose as another paired device.
 - There is no unattended access and no way to remember a yes.
 - While watched, Windows shows a bar that is always on top, and Android shows a notification plus its own
   screen sharing indicator. While controlled, Android also shows a floating bar.

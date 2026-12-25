@@ -75,6 +75,7 @@ pub extern "system" fn Java_app_twinmanager_Core_nDo(mut env: JNIEnv, _: JClass,
     match what.as_str() {
         "enabled" => h.set_enabled(on),
         "allow_control" => h.set_allow_control(on),
+        "autostart" => h.set_autostart(on),
         "paused" => h.set_paused(on),
         "stop" => h.stop(),
         "update" => updates.download(),

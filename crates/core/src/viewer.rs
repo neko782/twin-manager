@@ -37,6 +37,19 @@ impl Viewer {
         self.store.lock().unwrap().remove(key)
     }
 
+    /// This computer's own name, used while no alias is set.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn alias(&self) -> String {
+        self.store.lock().unwrap().alias().into()
+    }
+    /// The name others see from the next connection on. Empty goes back to [`Self::name`].
+    pub fn set_alias(&self, alias: &str) -> Result<()> {
+        let alias = if alias.trim().is_empty() { String::new() } else { clean_name(alias) };
+        self.store.lock().unwrap().set_alias(alias)
+    }
+
     /// Whether sessions should go through Cloudflare. Remembered, but [`Self::set_cloudflare`] has to start it.
     pub fn cloudflare(&self) -> bool {
         self.store.lock().unwrap().cloudflare()
@@ -52,15 +65,15 @@ impl Viewer {
     }
 
     async fn open(&self, to: EndpointAddr) -> Result<(iroh::endpoint::Connection, secure::Stream)> {
-        let (route, identity) = {
+        let (route, identity, name) = {
             let s = self.store.lock().unwrap();
-            (s.route_key()?, s.identity_key()?)
+            (s.route_key()?, s.identity_key()?, if s.alias().is_empty() { self.name.clone() } else { s.alias().into() })
         };
         let ep = self.endpoint.get_or_try_init(|| secure::endpoint(route, self.online, false)).await?;
         tokio::time::timeout(Duration::from_secs(30), async {
             let conn = ep.connect(to, secure::ALPN).await.context("Could not reach that device. Is sharing turned on there?")?;
             let mut tls = secure::dial(&conn, &identity).await.context("The secure connection failed")?;
-            write_msg(&mut tls, &Msg::Hello { version: VERSION, name: self.name.clone() }).await?;
+            write_msg(&mut tls, &Msg::Hello { version: VERSION, name }).await?;
             Ok((conn, tls))
         })
         .await
@@ -93,15 +106,16 @@ impl Viewer {
     }
 
     /// Runs until the session ends. Every received frame must be answered with [`Msg::Ack`].
-    pub async fn watch(&self, device: &Device, codecs: Vec<Codec>, at: Option<EndpointAddr>, mut out: mpsc::Receiver<Msg>, on: impl Fn(Event) + Send) {
-        let reason = match self.run(device, codecs, at, &mut out, &on).await {
+    /// `message` is shown to the other person instead of the usual sentence, unless it is empty.
+    pub async fn watch(&self, device: &Device, codecs: Vec<Codec>, message: String, at: Option<EndpointAddr>, mut out: mpsc::Receiver<Msg>, on: impl Fn(Event) + Send) {
+        let reason = match self.run(device, codecs, message, at, &mut out, &on).await {
             Ok(r) => r,
             Err(e) => e.to_string(),
         };
         on(Event::Ended(reason));
     }
 
-    async fn run(&self, device: &Device, codecs: Vec<Codec>, at: Option<EndpointAddr>, out: &mut mpsc::Receiver<Msg>, on: &(impl Fn(Event) + Send)) -> Result<String> {
+    async fn run(&self, device: &Device, codecs: Vec<Codec>, message: String, at: Option<EndpointAddr>, out: &mut mpsc::Receiver<Msg>, on: &(impl Fn(Event) + Send)) -> Result<String> {
         let to = match at {
             Some(a) => a,
             None => device.address.parse::<EndpointId>()?.into(),
@@ -113,13 +127,13 @@ impl Viewer {
             None => None,
         };
         let (conn, tls) = self.open(to).await?;
-        let r = self.session(tls, device, codecs, expected, out, on).await;
+        let r = self.session(tls, device, codecs, message, expected, out, on).await;
         conn.close(0u32.into(), b"");
         r
     }
 
     async fn session(
-        &self, mut tls: secure::Stream, device: &Device, codecs: Vec<Codec>, expected: Option<tunnel::Expected>,
+        &self, mut tls: secure::Stream, device: &Device, codecs: Vec<Codec>, message: String, expected: Option<tunnel::Expected>,
         out: &mut mpsc::Receiver<Msg>, on: &(impl Fn(Event) + Send),
     ) -> Result<String> {
         const LEFT: &str = "You disconnected";
@@ -133,7 +147,7 @@ impl Viewer {
             ensure!(secure::peer_key(&s)? == key, "This is not the device you paired with. Nothing was sent.");
             anyhow::Ok(s)
         })));
-        write_msg(&mut tls, &Msg::Connect { codecs, relay }).await?;
+        write_msg(&mut tls, &Msg::Connect { codecs, relay, message }).await?;
         // The UI drops its sender to disconnect.
         let mut first = Some(tokio::select! {
             m = read_msg(&mut tls) => m.context(LOST)?,

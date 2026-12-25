@@ -11,6 +11,47 @@ pub struct App {
     copied: Option<std::time::Instant>,
     remove: Option<(String, String)>,
     updates: crate::update::Updates,
+    note: String,
+}
+
+/// How Windows starts the app at sign-in: minimized.
+pub const AT_SIGN_IN: &str = "--sign-in";
+
+/// Adds or removes this user's sign-in entry. Turning it off in the Task Manager works too and is kept.
+fn open_with_windows(on: bool) -> anyhow::Result<()> {
+    use windows::{Win32::{Foundation::ERROR_FILE_NOT_FOUND, System::Registry::*}, core::{HSTRING, w}};
+    let (key, name) = (w!(r"Software\Microsoft\Windows\CurrentVersion\Run"), w!("Twin Manager"));
+    unsafe {
+        if on {
+            let v = HSTRING::from(format!("\"{}\" {AT_SIGN_IN}", std::env::current_exe()?.display()));
+            RegSetKeyValueW(HKEY_CURRENT_USER, key, name, REG_SZ.0, Some(v.as_ptr().cast()), (v.len() as u32 + 1) * 2).ok()?;
+        } else {
+            let r = RegDeleteKeyValueW(HKEY_CURRENT_USER, key, name);
+            if r != ERROR_FILE_NOT_FOUND {
+                r.ok()?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// False if the app is already open; that window is brought up instead. Two at once would
+/// compete for the same address.
+pub fn only_one() -> bool {
+    use windows::{Win32::{Foundation::WAIT_TIMEOUT, System::Threading::{CreateMutexW, WaitForSingleObject}, UI::WindowsAndMessaging::*}, core::w};
+    unsafe {
+        let Ok(m) = CreateMutexW(None, false, w!("TwinManagerRunning")) else { return true };
+        // Waits a little: right after an update the old version is still closing.
+        // The handle stays open until the app ends.
+        if WaitForSingleObject(m, 2000) != WAIT_TIMEOUT {
+            return true;
+        }
+        if let Ok(h) = FindWindowW(w!("Window Class"), w!("Twin Manager")) {
+            let _ = ShowWindow(h, SW_RESTORE);
+            let _ = SetForegroundWindow(h);
+        }
+        false
+    }
 }
 
 impl App {
@@ -22,8 +63,12 @@ impl App {
                 ctx.request_repaint();
             }
         });
+        // Written every time, because the file may have been moved.
+        if let Err(e) = open_with_windows(host.status().autostart) {
+            eprintln!("autostart: {e}");
+        }
         let overlay = win::start(host.clone());
-        Ok(Self { updates: crate::update::Updates::new(&rt, &cc.egui_ctx), host, overlay, copied: None, remove: None })
+        Ok(Self { updates: crate::update::Updates::new(&rt, &cc.egui_ctx), host, overlay, copied: None, remove: None, note: String::new() })
     }
 }
 
@@ -90,6 +135,21 @@ impl eframe::App for App {
                     }
                     ui.label("Allow requests to control mouse and keyboard");
                 });
+                ui.horizontal(|ui| {
+                    if switch(ui, s.autostart, true, "Open with Windows").clicked() {
+                        match open_with_windows(!s.autostart) {
+                            Ok(()) => {
+                                self.note.clear();
+                                self.host.set_autostart(!s.autostart);
+                            }
+                            Err(e) => self.note = format!("Could not change it: {e}"),
+                        }
+                    }
+                    ui.label("Open minimized, with sharing on, when I sign in to Windows");
+                });
+                if !self.note.is_empty() {
+                    ui.label(RichText::new(&self.note).color(AMBER));
+                }
                 ui.label(RichText::new("Ctrl+Alt+F12 turns everything off from anywhere.").weak());
                 if !s.message.is_empty() {
                     ui.label(&s.message);

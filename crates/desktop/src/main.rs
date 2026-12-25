@@ -64,6 +64,10 @@ fn main() -> eframe::Result {
         let _ = writeln!(std::io::stdout(), "{}", twin_core::update::CURRENT);
         return Ok(());
     }
+    #[cfg(windows)]
+    if !host::only_one() {
+        return Ok(());
+    }
     update::clean_up();
     let rt = tokio::runtime::Runtime::new().expect("async runtime");
     #[cfg(windows)]
@@ -87,6 +91,10 @@ fn main() -> eframe::Result {
                 s.spacing.button_padding = egui::vec2(12.0, 7.0);
                 s.spacing.item_spacing.y = 8.0;
             });
+            #[cfg(windows)]
+            if std::env::args().nth(1).as_deref() == Some(host::AT_SIGN_IN) {
+                cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            }
             #[cfg(windows)]
             return Ok(Box::new(host::App::new(cc, handle)?));
             #[cfg(not(windows))]
