@@ -14,7 +14,8 @@ done
 
 linux() {
     CARGO_TARGET_DIR=target/lin cargo build "${hide[@]}" --release -p twin-manager
-    cp target/lin/release/twin-manager dist/twin-manager-linux
+    # Replaced, not overwritten: it may be running.
+    cp --remove-destination target/lin/release/twin-manager dist/twin-manager-linux
 }
 windows() {
     CARGO_TARGET_DIR=target/win cargo build "${hide[@]}" --release --target x86_64-pc-windows-gnu -p twin-manager
