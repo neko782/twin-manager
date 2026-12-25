@@ -5561,7 +5561,7 @@ checksum = "d2df906b07856748fa3f6e0ad0cbaa047052d4a7dd609e231c4f72cee8c36f31"
 
 [[package]]
 name = "twin-android"
-version = "0.2.7"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "jni 0.21.1",
@@ -5573,7 +5573,7 @@ dependencies = [
 
 [[package]]
 name = "twin-android-server"
-version = "0.2.7"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "jni 0.21.1",
@@ -5586,7 +5586,7 @@ dependencies = [
 
 [[package]]
 name = "twin-core"
-version = "0.2.7"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "aws-lc-rs",
@@ -5610,7 +5610,7 @@ dependencies = [
 
 [[package]]
 name = "twin-manager"
-version = "0.2.7"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "cc",
